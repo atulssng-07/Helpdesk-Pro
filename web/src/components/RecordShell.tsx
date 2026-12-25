@@ -2,9 +2,10 @@
  * ERPNext-style form sidebar for every record page:
  *  left: Assigned To (+) · Attachments (+) · last edited / created
  *  bottom: comment box and the live Activity list (every change, from → to)
- * On a phone the sidebar slides in from the left (☰ button).
+ * The sidebar slides in from the left within the record page.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { ago } from './maps';
 
@@ -76,30 +77,71 @@ function useSidebar(recordKey: RecordKey, id: number | null) {
  * Wrap a record page. `refreshKey`: change it after the page saves something,
  * so the activity list updates at once.
  */
-export function RecordShell({ recordKey, id, children, refreshKey }: { recordKey: RecordKey; id: number | null; children: ReactNode; refreshKey?: unknown }) {
+export function RecordShell({ recordKey, id, children, refreshKey, showEmpty = false }: { recordKey: RecordKey; id: number | null; children: ReactNode; refreshKey?: unknown; showEmpty?: boolean }) {
   const { data, reload } = useSidebar(recordKey, id);
   const [open, setOpen] = useState(false);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (refreshKey !== undefined) reload();
   }, [refreshKey, reload]);
-  if (!id) return <>{children}</>;
+  useEffect(() => {
+    if (!open) return;
+    const previousFocus = document.activeElement;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    window.addEventListener('keydown', closeOnEscape);
+    closeRef.current?.focus();
+    return () => {
+      window.removeEventListener('keydown', closeOnEscape);
+      if (previousFocus instanceof HTMLElement && document.contains(previousFocus)) previousFocus.focus();
+    };
+  }, [open]);
+  if (!id && !showEmpty) return <>{children}</>;
   return (
     <div className="record-shell">
-      <button type="button" className="sidebar-toggle" onClick={() => setOpen(true)} aria-label="Open sidebar: assigned, files, activity">
-        ☰ <span>Assigned · Files{data ? ` (${data.files.length})` : ''}</span>
+      <button ref={toggleRef} type="button" className="sidebar-toggle" onClick={() => setOpen(true)} aria-label="Open record sidebar" aria-expanded={open} aria-controls="record-sidebar">
+        <ChevronRight size={17} aria-hidden="true" /> <span>Assigned · Files{data ? ` (${data.files.length})` : ''}</span>
       </button>
       {open && <div className="sidebar-backdrop" onClick={() => setOpen(false)} />}
-      <aside className={`form-sidebar overlay-sidebar${open ? ' opened' : ''}`} aria-label="Record sidebar">
-        <button type="button" className="sidebar-close" onClick={() => setOpen(false)} aria-label="Close sidebar">
-          ✕
+      <aside id="record-sidebar" className={`form-sidebar overlay-sidebar${open ? ' opened' : ''}`} role="dialog" aria-label="Record sidebar" aria-modal={open || undefined} aria-hidden={!open} inert={!open}>
+        <button ref={closeRef} type="button" className="sidebar-close" onClick={() => setOpen(false)} aria-label="Close record sidebar">
+          <ChevronLeft size={20} aria-hidden="true" />
         </button>
-        {data ? <SidebarBody recordKey={recordKey} id={id} data={data} reload={reload} /> : <p className="muted small">Loading…</p>}
+        {data && id ? <SidebarBody recordKey={recordKey} id={id} data={data} reload={reload} /> : id ? <p className="muted small">Loading…</p> : <NewRecordSidebar recordKey={recordKey} />}
       </aside>
       <div className="record-main">
         {children}
         {data && <ActivityList data={data} />}
       </div>
     </div>
+  );
+}
+
+function NewRecordSidebar({ recordKey }: { recordKey: RecordKey }) {
+  const recordName = recordKey === 'ticket' ? 'work order' : 'record';
+  return (
+    <>
+      <section className="sb-section">
+        <div className="sb-head">
+          <span className="sb-title"><span className="sb-icon" aria-hidden>👤</span> Assigned To</span>
+        </div>
+        <p className="sb-hint">Save this {recordName} before assigning users.</p>
+      </section>
+      <section className="sb-section">
+        <div className="sb-head">
+          <span className="sb-title"><span className="sb-icon" aria-hidden>📎</span> Attachments</span>
+        </div>
+        <p className="sb-hint">Save this {recordName} before adding files.</p>
+      </section>
+      <section className="sb-section">
+        <div className="sb-head">
+          <span className="sb-title"><span className="sb-icon" aria-hidden>🕘</span> Activity</span>
+        </div>
+        <p className="sb-hint">Comments and activity appear after saving.</p>
+      </section>
+    </>
   );
 }
 

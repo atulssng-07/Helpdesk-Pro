@@ -51,7 +51,6 @@ const GROUPS: Group[] = [
       { to: '/tickets', label: 'Work Orders', icon: ClipboardList, show: (u) => read(u, 'Ticket') },
       { to: '/service-reports', label: 'Service Reports', icon: FileCheck2, show: (u) => read(u, 'Service Report') },
       { to: '/projects', label: 'Projects', icon: FolderKanban, show: (u) => read(u, 'Project') },
-      { to: '/feedback', label: 'Customer Feedback', icon: MessageSquareHeart, show: (u) => read(u, 'Customer Feedback') },
       { to: '/serials', label: 'Serial Numbers', icon: ScanBarcode, show: (u) => read(u, 'Serial Number') },
       { to: '/planner', label: 'Call Planner', icon: CalendarDays, show: (u) => read(u, 'Service Call') && (u.perms['Service Call']!.read === 'all' || !u.engineerId) },
     ],
@@ -60,6 +59,7 @@ const GROUPS: Group[] = [
     title: 'Customers',
     items: [
       { to: '/customers', label: 'Customers', icon: Building2, show: (u) => read(u, 'Customer'), end: false },
+      { to: '/feedback', label: 'Customer Feedback', icon: MessageSquareHeart, show: (u) => read(u, 'Customer Feedback') },
       { to: '/sites', label: 'Sites', icon: MapPin, show: (u) => read(u, 'Site') },
       { to: '/assets', label: 'Assets', icon: HardDrive, show: (u) => read(u, 'Asset') },
     ],

@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router';
 import { api, ApiError, type CustomerDetailData, type SiteRow } from '../api';
 import { useGoWithFlash } from '../App';
+import { RecordShell } from '../components/RecordShell';
 
 type Form = { contactName: string; designation: string; mobile: string; whatsapp: string; email: string; isPrimary: boolean; siteId: string };
 const EMPTY: Form = { contactName: '', designation: '', mobile: '', whatsapp: '', email: '', isPrimary: false, siteId: '' };
@@ -87,7 +88,7 @@ export function ContactForm() {
   );
 
   return (
-    <>
+    <RecordShell recordKey="customer" id={customerId ? Number(customerId) : null}>
       <h2 className="section-title">{editing ? 'Edit contact' : 'Add contact'}</h2>
 
       {error && (
@@ -137,6 +138,6 @@ export function ContactForm() {
           </Link>
         </div>
       </form>
-    </>
+    </RecordShell>
   );
 }

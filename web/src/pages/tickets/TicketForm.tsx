@@ -20,6 +20,7 @@ import { SerialCheckBox, type SerialCheck } from '../serials/SerialParts';
 import { ProjectPicker } from './ProjectPicker';
 import { WorkOrderHistory } from './WorkOrderHistory';
 import { ADD, AddCategoryDialog, AddOptionDialog } from '../../components/QuickAdd';
+import { RecordShell } from '../../components/RecordShell';
 import { useValidDefault, withSaved } from '../../options';
 
 type Form = {
@@ -323,7 +324,7 @@ export function TicketForm() {
 
   const parentCat = cats.find((c) => String(c.id) === form.categoryId) ?? null;
   return (
-    <>
+    <RecordShell recordKey="ticket" id={editing && ticketId ? Number(ticketId) : null} showEmpty={!editing}>
       {(adding === 'category' || adding === 'subcategory') && (
         <AddCategoryDialog
           parent={adding === 'subcategory' ? parentCat : null}
@@ -855,6 +856,6 @@ export function TicketForm() {
         <WorkOrderHistory customerId={customerId ?? null} siteId={form.siteId} floorId={form.floorId} categoryId={form.categoryId} subcategoryId={form.subcategoryId} excludeId={editing ? ticketId : undefined} />
         </div>
       )}
-    </>
+    </RecordShell>
   );
 }
