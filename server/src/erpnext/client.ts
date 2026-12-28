@@ -88,6 +88,14 @@ export class ErpnextClient {
     return data as Row;
   }
 
+  /** GET a whitelisted method (read-only), e.g. frappe.desk.form.load.getdoctype. Returns the whole JSON answer. */
+  async getMethod(path: string, params: Record<string, string> = {}): Promise<Record<string, unknown>> {
+    if (!this.isConfigured()) throw new ErpnextError('ERPNext is not configured. Set ERPNEXT_URL, ERPNEXT_API_KEY and ERPNEXT_API_SECRET in .env.');
+    const qs = new URLSearchParams(params).toString();
+    const body = await this.get(`${this.settings.url}/api/method/${path}${qs ? `?${qs}` : ''}`, path);
+    return (body ?? {}) as Record<string, unknown>;
+  }
+
   /** Create a document. Not retried here: the caller looks the record up before trying again (no duplicates). */
   async insert(doctype: string, doc: Row): Promise<Row> {
     return this.write('POST', `/api/resource/${encodeURIComponent(doctype)}`, doc, doctype);

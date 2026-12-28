@@ -21,7 +21,7 @@ export const { db, pool } = createDatabase(TEST_DATABASE_URL);
 export const ZONE = { dehradun: 1, rishikesh: 2, kumaon: 3, delhi: 4, mumbai: 5, gujarat: 6, other: 7 } as const;
 
 export async function resetDb() {
-  await pool.query('truncate erp_projects, erp_wo_sync_log, password_resets, user_guide_prefs, module_guides, feedback_events, feedback_requests, assignment_audits, skill_relations, erp_serial_syncs, erp_serials, permission_audit_logs, permission_snapshots, permission_levels, permission_level_fields, service_report_approvals, service_report_revisions, service_report_signatures, service_report_materials, service_report_photos, service_reports, lystloc_customer_contacts, lystloc_customers, lystloc_employees, lystloc_attendance, visit_verifications, lystloc_events, email_templates, communications, ticket_engineer_ratings, record_activity, record_comments, record_assignments, call_reschedules, call_visit_days, travel_claims, engineer_locations, location_requests, route_cache, notifications, push_subscriptions, call_activities, service_charge_lines, call_engineers, service_calls, charge_rates, attachments, ticket_activities, ticket_assets, tickets, holidays, sla_policy_rules, sla_policies, ticket_categories, engineer_skills, engineers, skills, amc_contract_sites, amc_contracts, doc_counters, assets, sites, contacts, customers, zones, sync_logs, select_options, users, role_profiles, roles restart identity cascade');
+  await pool.query('truncate runo_api_reservations, runo_api_budget, runo_sync_state, erp_projects, erp_wo_sync_log, password_resets, user_guide_prefs, module_guides, feedback_events, feedback_requests, assignment_audits, skill_relations, erp_serial_syncs, erp_serials, permission_audit_logs, permission_snapshots, permission_levels, permission_level_fields, service_report_approvals, service_report_revisions, service_report_signatures, service_report_materials, service_report_photos, service_reports, lystloc_customer_contacts, lystloc_customers, lystloc_employees, lystloc_attendance, visit_verifications, lystloc_events, email_templates, communications, ticket_engineer_ratings, record_activity, record_comments, record_assignments, call_reschedules, call_visit_days, travel_claims, engineer_locations, location_requests, route_cache, notifications, push_subscriptions, call_activities, service_charge_lines, call_engineers, service_calls, charge_rates, attachments, ticket_activities, ticket_assets, tickets, holidays, sla_policy_rules, sla_policies, ticket_categories, engineer_skills, engineers, skills, amc_contract_sites, amc_contracts, doc_counters, assets, sites, contacts, customers, zones, sync_logs, select_options, users, role_profiles, roles restart identity cascade');
   await pool.query('insert into roles select * from seed.roles; insert into doc_permissions select * from seed.doc_permissions; insert into permission_levels select * from seed.permission_levels; insert into permission_level_fields select * from seed.permission_level_fields; insert into select_options select * from seed.select_options; delete from app_settings; insert into app_settings select * from seed.app_settings; insert into email_templates (name, subject, body, is_shared) select name, subject, body, is_shared from seed.email_templates order by id;');
   await pool.query("select setval('roles_id_seq', (select max(id) from roles)), setval('doc_permissions_id_seq', (select max(id) from doc_permissions)), setval('select_options_id_seq', (select max(id) from select_options)), setval('permission_levels_id_seq', greatest(1, (select max(id) from permission_levels))), setval('permission_level_fields_id_seq', greatest(1, (select max(id) from permission_level_fields)))");
   await pool.query('alter sequence site_code_seq restart with 1');
@@ -69,6 +69,16 @@ export function fakeErpnext() {
     down: false,
     /** ERPNext refuses to submit a Maintenance Visit with this message. */
     refuseSubmit: '',
+    /** DocType definitions: Maintenance Visit with the three existing custom_fsm_* fields (ERPNext v15 standard fields). */
+    meta: {
+      'Maintenance Visit': [
+        ...['customer', 'customer_name', 'contact_person', 'contact_mobile', 'customer_address', 'mntc_date', 'mntc_time', 'completion_status', 'maintenance_type', 'customer_feedback', 'company', 'purposes'].map((fieldname) => ({ fieldname, fieldtype: 'Data' })),
+        { fieldname: 'custom_fsm_work_order_id', label: 'FSM Work Order ID', fieldtype: 'Data', unique: 0, allow_on_submit: 0 },
+        { fieldname: 'custom_fsm_work_order_no', label: 'FSM Work Order No', fieldtype: 'Data', allow_on_submit: 0 },
+        { fieldname: 'custom_fsm_status', label: 'FSM Status', fieldtype: 'Select', options: '\nNew\nAcknowledged\nIn Progress\nVisit Required\nOn Hold\nResolved\nClosed\nCancelled', allow_on_submit: 1 },
+      ],
+      'Maintenance Visit Purpose': ['item_code', 'serial_no', 'description', 'work_done', 'service_person', 'prevdoc_doctype', 'prevdoc_docname'].map((fieldname) => ({ fieldname, fieldtype: 'Data' })),
+    } as Record<string, Record<string, unknown>[]>,
   };
   const CHILD: Record<string, string> = { 'Delivery Note Item': 'items', 'Sales Invoice Item': 'items', 'Sales Order Item': 'items', 'Serial and Batch Entry': 'entries' };
   const test = (v: unknown, op: string, want: unknown) => {
@@ -76,6 +86,7 @@ export function fakeErpnext() {
     const b = String(want ?? '').toLowerCase();
     if (op === '=') return v === want || (typeof want !== 'number' && a === b);
     if (op === 'is') return want === 'set' ? a !== '' : a === '';
+    if (op === 'in') return (want as unknown as unknown[]).map((x) => String(x).toLowerCase()).includes(a);
     if (op === 'like') return new RegExp(`^${b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*')}$`, 's').test(a);
     return false;
   };
@@ -137,7 +148,8 @@ export function fakeErpnext() {
     const ds = Number(doc.docstatus ?? 0);
     if (ds === 2) return invalid('Cannot edit cancelled document');
     if (ds === 1) {
-      const bad = Object.keys(body).filter((k) => !k.startsWith('custom_hdp_') && k !== 'docstatus');
+      const onSubmit = new Set((state.meta[doctype] ?? []).filter((f) => Number(f.allow_on_submit) === 1).map((f) => String(f.fieldname)));
+      const bad = Object.keys(body).filter((k) => !onSubmit.has(k) && k !== 'docstatus');
       if (bad.length) return invalid(`Not allowed to change ${bad.join(', ')} after submission`);
     }
     if (body.docstatus === 1 && ds === 0 && state.refuseSubmit) return invalid(state.refuseSubmit);
@@ -150,6 +162,13 @@ export function fakeErpnext() {
     if (state.status !== 200) return new Response(JSON.stringify({ exc: 'Server error' }), { status: state.status });
     if (state.down) throw new TypeError('fetch failed: connect ECONNREFUSED');
     const method = (init?.method ?? 'GET').toUpperCase();
+    // DocType definitions (frappe.desk.form.load.getdoctype) and the API user
+    if (u.pathname === '/api/method/frappe.desk.form.load.getdoctype') {
+      if (state.forbidden.includes('getdoctype')) return new Response('{"exc_type":"PermissionError"}', { status: 403 });
+      const dt = u.searchParams.get('doctype') ?? '';
+      return Response.json({ docs: Object.entries(state.meta).filter(([n]) => n === dt || n.startsWith(`${dt} `)).map(([name, fields]) => ({ name, fields })) });
+    }
+    if (u.pathname === '/api/method/frappe.auth.get_logged_user') return Response.json({ message: 'hdp-sync@dreamzcraft.test' });
     if (method === 'POST' || method === 'PUT') {
       const wm = decodeURIComponent(u.pathname).match(/\/api\/resource\/([^/]+)(?:\/(.+))?$/);
       if (!wm) return new Response('{}', { status: 404 });

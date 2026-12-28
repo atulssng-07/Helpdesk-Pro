@@ -10,26 +10,44 @@ import { api, ApiError, formatDateTime } from '../../api';
 import { useAuth, useCan } from '../../App';
 import { PageActions } from '../../components/PageNav';
 
-type Settings = { enabled: boolean; syncFrom: string | null; company: string; salesPerson: string; maintenanceType: 'Breakdown' | 'Unscheduled'; fieldsReadyAt: string | null };
+type ErpField = { fieldname: string; exists: boolean; label: string; fieldtype: string; options: string[]; allowOnSubmit: boolean; unique: boolean; reqd: boolean };
+type Inspection = { checkedAt: string; fields: Record<string, ErpField>; standard: Record<string, boolean>; purpose: Record<string, boolean>; problems: string[]; notes: string[]; ok: boolean; source: string };
+type SubmitOn = 'never' | 'resolved' | 'closed';
+type Settings = {
+  enabled: boolean; syncFrom: string | null; company: string; salesPerson: string; maintenanceType: 'Breakdown' | 'Unscheduled';
+  inspection: Inspection | null; statusMap: Record<string, string>; submitOn: SubmitOn; testPassedAt: string | null; testTicketId: number | null;
+};
 type Health = {
   settings: Settings;
   state: { lastRunAt: string | null; lastSuccessAt: string | null; connectionOk: boolean | null; connectionMessage: string };
   counts: Record<string, number>;
   fieldMap: { info: string; erp: string; owner: string; note: string }[];
+  statuses: string[];
+  statusMap: Record<string, string>;
+  statusOptions: string[] | null;
+  unmapped: string[];
+  readiness: string[];
   configured: boolean;
   erpUrl: string;
 };
-type Prep = { connection?: { url: string; apiUser: string; checkedAt: string }; checks?: { doctype: string; need: string; ok: boolean; message: string }[]; fields: { fieldname: string; label: string; fieldtype: string; exists: boolean }[]; missing: number; canReadVisits: boolean; visitMessage: string; companies: string[]; salesPersons: { name: string; employee: string }[]; created?: string[] };
+type Check = {
+  connection: { url: string; apiUser: string; checkedAt: string };
+  checks: { doctype: string; need: string; ok: boolean; message: string }[];
+  inspection: Inspection;
+  companies: string[];
+  salesPersons: { name: string; employee: string }[];
+};
+type TestReport = { workOrder: string; ticketId: number; mvName: string | null; url: string | null; passed: boolean; steps: { step: string; ok: boolean; detail: string }[]; at: string };
 type PlanRow = { ticketId: number; workOrder: string; created: string; status: string; customer: string; customerErpId: string; action: string; group: string; visit: string; note: string };
 type Preview = {
-  settings: { company: string; salesPerson: string; syncFrom: string | null; fieldsReady: boolean };
+  settings: { company: string; salesPerson: string; syncFrom: string | null; checked: boolean };
   scope: { from: string | null; oldest: string | null; newest: string | null; byStatus: Record<string, number> };
   metrics: {
     totalWorkOrders: number; alreadyLinked: number; inScope: number; existingErpRecords: number | null; matching: number; toCreate: number; toUpdate: number;
     unmatchedErp: number; duplicateCandidates: number; missingCustomers: number; invalidMappings: number; validationErrors: number; withWarnings: number;
   };
   samples: Record<'create' | 'link' | 'duplicate' | 'missingCustomer' | 'invalidMapping' | 'validationError', PlanRow[]>;
-  erpnext: { visitsWithoutWorkOrder: number; orphans: { workOrder: string; visits: string[] }[]; duplicates: { workOrder: string; visits: string[] }[]; fieldsMissing: boolean; errors: string[] };
+  erpnext: { visitsWithoutWorkOrder: number; orphans: { workOrderId: string; zohoFsmId: boolean; visits: string[] }[]; duplicates: { workOrderId: string; visits: string[] }[]; fieldsMissing: boolean; errors: string[] };
 };
 type LogRow = {
   id: number; ticketId: number | null; customerId: number | null; customerName: string | null; direction: string; operation: string; status: string;
@@ -172,23 +190,19 @@ export function ErpWoSync() {
 
 function Setup({ h, onDone, setMsg }: { h: Health; onDone: () => void; setMsg: (m: Msg) => void }) {
   const s = h.settings;
-  const [prep, setPrep] = useState<Prep | null>(null);
-  const [form, setForm] = useState({ company: s.company, salesPerson: s.salesPerson, maintenanceType: s.maintenanceType });
+  const insp = s.inspection;
+  const [check, setCheck] = useState<Check | null>(null);
+  const [form, setForm] = useState({ company: s.company, salesPerson: s.salesPerson, maintenanceType: s.maintenanceType, submitOn: s.submitOn });
+  const [map, setMap] = useState<Record<string, string>>(h.statusMap);
+  const [testNo, setTestNo] = useState('');
+  const [report, setReport] = useState<TestReport | null>(null);
   const [busy, setBusy] = useState('');
-  const check = async () => {
-    setBusy('check');
-    try {
-      setPrep(await api<Prep>('GET', '/erp-wo-sync/prepare'));
-    } catch (e) {
-      setMsg({ ok: false, text: err(e, 'Could not read ERPNext.') });
-    } finally {
-      setBusy('');
-    }
-  };
-  const run = async (key: string, fn: () => Promise<string>) => {
+  useEffect(() => setMap(h.statusMap), [h.statusMap]);
+  const run = async (key: string, fn: () => Promise<string | void>) => {
     setBusy(key);
     try {
-      setMsg({ ok: true, text: await fn() });
+      const text = await fn();
+      if (text) setMsg({ ok: true, text });
       onDone();
     } catch (e) {
       setMsg({ ok: false, text: err(e, 'Not saved.') });
@@ -196,54 +210,69 @@ function Setup({ h, onDone, setMsg }: { h: Health; onDone: () => void; setMsg: (
       setBusy('');
     }
   };
-  const companies = prep?.companies.length ? prep.companies : form.company ? [form.company] : [];
-  const people = prep?.salesPersons.length ? prep.salesPersons.map((p) => p.name) : form.salesPerson ? [form.salesPerson] : [];
+  const companies = check?.companies.length ? check.companies : form.company ? [form.company] : [];
+  const people = check?.salesPersons.length ? check.salesPersons.map((p) => p.name) : form.salesPerson ? [form.salesPerson] : [];
+  const opts = h.statusOptions;
+  const statusOnSubmit = !!insp?.fields.custom_fsm_status?.allowOnSubmit;
+  const ready = h.readiness.length === 0;
   return (
     <section className="card">
       <h2 className="card-title">Setup</h2>
       <ol className="erpwo-steps">
-        <li className={s.fieldsReadyAt ? 'done' : ''}>
+        <li className={insp?.ok ? 'done' : ''}>
           <div>
-            <b>Prepare ERPNext</b> — adds a “HelpDesk Pro” section of {prep?.fields.length ?? 24} fields to Maintenance Visit (work order number, exact status, priority, engineer, site, project…). Existing fields are left alone. Needs an API user with the System Manager role.
-            {s.fieldsReadyAt && <span className="muted small"> Done {formatDateTime(s.fieldsReadyAt)}.</span>}
+            <b>Check ERPNext</b> — reads the Maintenance Visit fields and confirms your three existing fields (<span className="mono">custom_fsm_work_order_id</span>, <span className="mono">custom_fsm_work_order_no</span>, <span className="mono">custom_fsm_status</span>). <b>Nothing is created or changed in ERPNext.</b>
+            {insp && <span className="muted small"> Last checked {formatDateTime(insp.checkedAt)}.</span>}
           </div>
           <div className="erpwo-row">
-            <button type="button" className="btn btn-secondary btn-small" disabled={!!busy} onClick={() => void check()}>
-              {busy === 'check' ? 'Checking…' : 'Check ERPNext'}
+            <button type="button" className="btn btn-secondary btn-small" disabled={!!busy} onClick={() => void run('check', async () => setCheck(await api<Check>('GET', '/erp-wo-sync/check')))}>
+              {busy === 'check' ? 'Reading ERPNext…' : insp ? 'Check again' : 'Check ERPNext'}
             </button>
-            {prep?.connection && (
+            {check && (
               <span className="small">
-                Connected to <b>{prep.connection.url.replace(/^https?:\/\//, '')}</b> as <b>{prep.connection.apiUser}</b>
+                Connected to <b>{check.connection.url.replace(/^https?:\/\//, '')}</b> as <b>{check.connection.apiUser}</b>
               </span>
             )}
-            {prep && (
-              <>
-                <span className="small">
-                  {prep.missing ? `${prep.missing} field${prep.missing === 1 ? '' : 's'} to add` : 'All fields are in ERPNext'}
-                  {!prep.canReadVisits && <span className="text-error"> · cannot read Maintenance Visit: {prep.visitMessage}</span>}
-                </span>
-                {(prep.missing > 0 || !s.fieldsReadyAt) && (
-                  <button
-                    type="button"
-                    className="btn btn-small"
-                    disabled={!!busy}
-                    onClick={() =>
-                      void run('prep', async () => {
-                        const r = await api<Prep>('POST', '/erp-wo-sync/prepare');
-                        setPrep(r);
-                        return r.created?.length ? `Added ${r.created.length} fields to Maintenance Visit in ERPNext.` : 'ERPNext already had every field.';
-                      })
-                    }
-                  >
-                    {busy === 'prep' ? 'Adding…' : prep.missing ? `Add ${prep.missing} fields` : 'Mark as prepared'}
-                  </button>
-                )}
-              </>
-            )}
           </div>
-          {prep?.checks && (
+          {insp && (
+            <>
+              <div className="table-wrap">
+                <table className="table compact erpwo-fields">
+                  <thead>
+                    <tr>
+                      <th>Field</th>
+                      <th>Found</th>
+                      <th>Type</th>
+                      <th>Options</th>
+                      <th>Allow on Submit</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.values(insp.fields).map((f) => (
+                      <tr key={f.fieldname}>
+                        <td className="mono small">{f.fieldname}</td>
+                        <td>{f.exists ? <span className="badge badge-green">Yes</span> : <span className="badge badge-red">Missing</span>}</td>
+                        <td className="small">{f.fieldtype || '—'}</td>
+                        <td className="small">{f.options.filter(Boolean).join(' · ') || '—'}</td>
+                        <td className="small">{f.exists ? (f.allowOnSubmit ? 'Yes' : 'No') : '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {insp.problems.length > 0 && <div className="alert alert-error">Fix in ERPNext (HelpDesk Pro will not create or change fields): {insp.problems.join('; ')}.</div>}
+              {insp.notes.length > 0 && (
+                <ul className="small erpwo-notes">
+                  {insp.notes.map((n) => (
+                    <li key={n}>{n}</li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+          {check?.checks && (
             <ul className="erpwo-checks">
-              {prep.checks.map((c) => (
+              {check.checks.map((c) => (
                 <li key={c.doctype} className={c.ok ? 'ok' : 'bad'} title={c.message}>
                   <span aria-hidden="true">{c.ok ? '✓' : '✗'}</span> <b>{c.doctype}</b> <span className="muted">— {c.ok ? c.need : c.message}</span>
                 </li>
@@ -251,9 +280,10 @@ function Setup({ h, onDone, setMsg }: { h: Health; onDone: () => void; setMsg: (
             </ul>
           )}
         </li>
-        <li className={s.company && s.salesPerson ? 'done' : ''}>
+
+        <li className={s.company && s.salesPerson && !h.unmapped.length && insp ? 'done' : ''}>
           <div>
-            <b>Defaults for new visits</b> — a Maintenance Visit needs a company and a Sales Person. The engineer's own Sales Person (linked to the same ERPNext Employee) is used when there is one; otherwise the default below.
+            <b>Defaults and status mapping</b> — a Maintenance Visit needs a company and a Sales Person (the engineer's own Sales Person is used when linked to the same Employee). Each HelpDesk status needs an option of <span className="mono">custom_fsm_status</span>; only exact matches are filled in for you.
           </div>
           <div className="erpwo-form">
             <label>
@@ -289,20 +319,117 @@ function Setup({ h, onDone, setMsg }: { h: Health; onDone: () => void; setMsg: (
                 <option>Unscheduled</option>
               </select>
             </label>
-            <button type="button" className="btn btn-small" disabled={!!busy} onClick={() => void run('save', async () => (await api('PUT', '/erp-wo-sync/settings', form), 'Saved.'))}>
+            <label>
+              <span>Submit the visit</span>
+              <select value={form.submitOn} onChange={(e) => setForm({ ...form, submitOn: e.target.value as SubmitOn })}>
+                <option value="never">Never (keep as Draft)</option>
+                <option value="closed">When the work order is Closed</option>
+                <option value="resolved" disabled={!statusOnSubmit}>
+                  When Resolved{statusOnSubmit ? '' : ' (needs Allow on Submit)'}
+                </option>
+              </select>
+            </label>
+          </div>
+          {insp && (
+            <div className="table-wrap erpwo-map-table">
+              <table className="table compact">
+                <thead>
+                  <tr>
+                    <th>HelpDesk Pro status</th>
+                    <th>custom_fsm_status in ERPNext</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {h.statuses.map((st) => (
+                    <tr key={st} className={!map[st] ? 'row-warn' : undefined}>
+                      <td>{st}</td>
+                      <td>
+                        {opts ? (
+                          <select value={map[st] ?? ''} onChange={(e) => setMap({ ...map, [st]: e.target.value })} aria-label={`ERPNext status for ${st}`}>
+                            <option value="">Choose…</option>
+                            {opts.map((o) => (
+                              <option key={o}>{o}</option>
+                            ))}
+                          </select>
+                        ) : (
+                          <input type="text" value={map[st] ?? ''} onChange={(e) => setMap({ ...map, [st]: e.target.value })} aria-label={`ERPNext status for ${st}`} />
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div className="erpwo-row">
+            <button type="button" className="btn btn-small" disabled={!!busy} onClick={() => void run('save', async () => (await api('PUT', '/erp-wo-sync/settings', { ...form, statusMap: map }), 'Saved.'))}>
               Save
             </button>
+            {h.unmapped.length > 0 && <span className="small text-error">Still to choose: {h.unmapped.join(', ')}</span>}
           </div>
         </li>
+
+        <li className={s.testPassedAt ? 'done' : ''}>
+          <div>
+            <b>Test with one work order</b> — create one clearly named work order (e.g. "TEST — HelpDesk sync"), enter its number, and run the test. It syncs it, syncs it again, then reads the visit back from ERPNext and checks the three fields, the customer and that exactly one visit carries its ID.
+            {s.testPassedAt && <span className="muted small"> Passed {formatDateTime(s.testPassedAt)}.</span>}
+          </div>
+          <div className="erpwo-row">
+            <input type="text" className="mono" value={testNo} onChange={(e) => setTestNo(e.target.value)} placeholder="WO-2612-0012" aria-label="Test work order number" style={{ maxWidth: 200 }} />
+            <button
+              type="button"
+              className="btn btn-secondary btn-small"
+              disabled={!!busy || !testNo.trim() || !ready}
+              title={ready ? undefined : `First: ${h.readiness.join('; ')}`}
+              onClick={() =>
+                void run('test', async () => {
+                  const r = await api<TestReport>('POST', '/erp-wo-sync/test', { workOrder: testNo.trim() });
+                  setReport(r);
+                  return r.passed ? `Test passed: ${r.workOrder} ↔ ${r.mvName ?? ''}.` : undefined;
+                })
+              }
+            >
+              {busy === 'test' ? 'Testing…' : 'Run test'}
+            </button>
+            {!ready && <span className="small muted">First: {h.readiness.join('; ')}</span>}
+          </div>
+          {report && (
+            <div className={`erpwo-test ${report.passed ? 'ok' : 'bad'}`}>
+              <b>
+                {report.passed ? '✓ Test passed' : '✗ Test failed'} — {report.workOrder}
+                {report.mvName && (
+                  <>
+                    {' '}↔{' '}
+                    {report.url ? (
+                      <a href={report.url} target="_blank" rel="noreferrer" className="mono">
+                        {report.mvName}
+                      </a>
+                    ) : (
+                      <span className="mono">{report.mvName}</span>
+                    )}
+                  </>
+                )}
+              </b>
+              <ul>
+                {report.steps.map((x) => (
+                  <li key={x.step} className={x.ok ? 'ok' : 'bad'}>
+                    <span aria-hidden="true">{x.ok ? '✓' : '✗'}</span> {x.step} — <span className="muted">{x.detail}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </li>
+
         <li className={s.enabled ? 'done' : ''}>
           <div>
-            <b>Switch on</b> — work orders created from that moment are sent to ERPNext. Older ones wait for the initial sync below (preview first).
+            <b>Switch on</b> — work orders created from then on are sent automatically. Older ones wait for the initial sync (preview first). Possible only after the test passed.
           </div>
           <div className="erpwo-row">
             <button
               type="button"
               className={`btn btn-small ${s.enabled ? 'btn-secondary' : ''}`}
-              disabled={!!busy}
+              disabled={!!busy || (!s.enabled && (!ready || !s.testPassedAt))}
               onClick={() => void run('toggle', async () => (await api('PUT', '/erp-wo-sync/settings', { enabled: !s.enabled }), s.enabled ? 'Sync switched off. Nothing more is sent until it is switched on.' : 'Sync switched on.'))}
             >
               {s.enabled ? 'Switch off' : 'Switch on'}
@@ -465,13 +592,13 @@ function PreviewReport({ p, from, busy, onConfirm }: { p: Preview; from: string;
           </summary>
           <ul className="small">
             {p.erpnext.orphans.map((o) => (
-              <li key={`o${o.workOrder}`}>
-                {o.visits.join(', ')} → {o.workOrder} (no such work order here)
+              <li key={`o${o.workOrderId}`}>
+                {o.visits.join(', ')} → ID {o.workOrderId} {o.zohoFsmId ? '(a Zoho FSM ID — left as it is)' : '(no such work order here)'}
               </li>
             ))}
             {p.erpnext.duplicates.map((o) => (
-              <li key={`d${o.workOrder}`}>
-                {o.workOrder} is on {o.visits.join(', ')}
+              <li key={`d${o.workOrderId}`}>
+                ID {o.workOrderId} is on {o.visits.join(', ')}
               </li>
             ))}
           </ul>
