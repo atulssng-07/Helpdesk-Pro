@@ -344,6 +344,13 @@
       "when": 1798283743902,
       "tag": "0048_runo_snapshot_customer_links",
       "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "7",
+      "when": 1798449735570,
+      "tag": "0049_dn_asset_import",
+      "breakpoints": true
     }
   ]
 }

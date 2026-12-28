@@ -66,6 +66,7 @@ const NODES: RouteNode[] = [
   R('/customers/:customerId/communications', 'Communication', '/customers/:customerId', 'customer-detail', 'Communication'),
   R('/sites', 'Sites', undefined, 'sites', 'Site'),
   R('/assets', 'Assets', undefined, 'assets', 'Asset'),
+  R('/assets/erp-import', 'Import from ERPNext', '/assets', 'assets', 'Asset'),
   // Field
   R('/engineers', 'Engineers', undefined, 'engineers', 'Engineer'),
   R('/engineers/new', 'New Engineer', '/engineers', 'engineers', 'Engineer'),

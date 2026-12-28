@@ -2479,3 +2479,14 @@ td.empty { text-align: left; color: var(--muted); }
 .erpwo-test.bad { border-color: #f0b4b4; background: #fdf3f3; }
 .erpwo-test ul { margin: 6px 0 0; padding-left: 4px; list-style: none; }
 .erpwo-test li.bad { color: #b42318; }
+.asset-find { width: 100%; max-width: 360px; margin: 4px 0 8px; }
+.asset-pick { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.asset-pick > label { display: flex; gap: 6px; align-items: baseline; flex: 1 1 auto; min-width: 0; }
+.asset-hist { flex-basis: 100%; margin: 2px 0 4px 24px; padding-left: 10px; border-left: 2px solid var(--border, #ddd); list-style: none; }
+.filter-date { display: inline-flex; align-items: center; gap: 4px; }
+.filter-date input { width: 140px; }
+.asset-erp h2 .badge { vertical-align: middle; font-weight: 500; }
+.cust-assets td:first-child { min-width: 170px; }
+.cust-assets td:nth-child(2), .cust-assets td:nth-child(3), .cust-assets td:nth-child(4), .cust-assets td:nth-child(5), .cust-assets td:nth-child(6) { white-space: nowrap; }
+.cust-assets td:nth-child(7) { min-width: 140px; }
+.form input[readonly] { background: var(--surface-2, #f3f4f6); color: var(--muted, #555); cursor: not-allowed; }

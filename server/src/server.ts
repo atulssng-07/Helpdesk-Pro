@@ -7,6 +7,7 @@ import { getPerfSettings } from './performance/settings.js';
 import { refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
 import { appSettings } from './db/schema.js';
 import { runWoSync, setWoSyncKick } from './erpnext/wo-sync.js';
+import { scheduledDnImport } from './erpnext/dn-assets.js';
 
 const config = loadConfig();
 assertSessionSecret(config);
@@ -67,6 +68,8 @@ if (config.env !== 'test') {
   });
   setTimeout(() => void woSync(), 45_000).unref();
   setInterval(() => void woSync(), 2 * 60_000).unref();
+  // ERPNext Delivery Notes → assets: newly submitted notes, every 30 minutes (only when switched on after a passed test)
+  setInterval(() => void scheduledDnImport({ db, erp: config.erpnext }).catch((e) => console.error('[dn-assets]', e)), 30 * 60_000).unref();
   setTimeout(cleanup, 60_000).unref();
   setInterval(cleanup, 24 * 60 * 60_000).unref();
 }

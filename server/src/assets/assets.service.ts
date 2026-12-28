@@ -20,7 +20,7 @@ import { alias } from 'drizzle-orm/pg-core';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import type { Db } from '../db/client.js';
-import { ASSET_CATEGORIES, ASSET_STATUSES, amcContracts, assets, customers, sites, type Asset } from '../db/schema.js';
+import { ASSET_CATEGORIES, ASSET_STATUSES, amcContracts, assets, customers, erpProjects, siteFloors, sites, type Asset } from '../db/schema.js';
 import { HttpError, invalid, notFound } from '../lib/errors.js';
 import { getCustomer } from '../customers/customers.service.js';
 import { checkAmcForAsset } from '../amc/amc.service.js';
@@ -51,6 +51,10 @@ export type AssetListQuery = {
   warranty?: 'in' | 'expired' | 'none';
   amcId?: number;
   amc?: 'yes' | 'no';
+  project?: string;
+  source?: string;
+  deliveredFrom?: string;
+  deliveredTo?: string;
   page: number;
   pageSize: number;
 };
@@ -66,6 +70,7 @@ export async function listAssets(db: Db, query: AssetListQuery, today: string) {
       or(
         ilike(assets.assetCode, p), ilike(assets.serialNo, p), ilike(assets.brand, p), ilike(assets.modelNo, p),
         ilike(assets.ipAddress, p), ilike(assets.locationDetail, p), ilike(assets.erpnextItemCode, p),
+        ilike(assets.assetName, p), ilike(assets.itemName, p), ilike(assets.erpDeliveryNote, p),
       )!,
     );
   }
@@ -79,6 +84,13 @@ export async function listAssets(db: Db, query: AssetListQuery, today: string) {
   if (query.amcId) conditions.push(eq(assets.amcId, query.amcId));
   if (query.amc === 'yes') conditions.push(sql`${assets.amcId} is not null`);
   if (query.amc === 'no') conditions.push(isNull(assets.amcId));
+  if (query.project === '-') conditions.push(eq(assets.erpProject, ''));
+  else if (query.project) conditions.push(eq(assets.erpProject, query.project));
+  // dn = linked to an ERPNext Delivery Note (imported or a hand-entered serial linked later); manual = not linked
+  if (query.source === 'dn') conditions.push(sql`${assets.erpDeliveryNote} is not null`);
+  if (query.source === 'manual') conditions.push(isNull(assets.erpDeliveryNote));
+  if (query.deliveredFrom && /^\d{4}-\d{2}-\d{2}$/.test(query.deliveredFrom)) conditions.push(sql`${assets.deliveryDate} >= ${query.deliveredFrom}::date`);
+  if (query.deliveredTo && /^\d{4}-\d{2}-\d{2}$/.test(query.deliveredTo)) conditions.push(sql`${assets.deliveryDate} <= ${query.deliveredTo}::date`);
   const where = and(...conditions);
 
   const base = () =>
@@ -102,12 +114,25 @@ export async function listAssets(db: Db, query: AssetListQuery, today: string) {
         parentCode: parent.assetCode,
         amcId: assets.amcId,
         amcNo: amcContracts.contractNo,
+        source: assets.source,
+        assetName: assets.assetName,
+        itemName: assets.itemName,
+        erpnextItemCode: assets.erpnextItemCode,
+        erpDeliveryNote: assets.erpDeliveryNote,
+        deliveryDate: assets.deliveryDate,
+        deliveredQty: assets.deliveredQty,
+        uom: assets.uom,
+        erpProject: assets.erpProject,
+        projectName: erpProjects.projectName,
+        floorName: siteFloors.name,
       })
       .from(assets)
       .innerJoin(sites, eq(sites.id, assets.siteId))
       .innerJoin(customers, eq(customers.id, assets.customerId))
       .leftJoin(parent, eq(parent.id, assets.parentAssetId))
-      .leftJoin(amcContracts, eq(amcContracts.id, assets.amcId));
+      .leftJoin(amcContracts, eq(amcContracts.id, assets.amcId))
+      .leftJoin(erpProjects, eq(erpProjects.name, assets.erpProject))
+      .leftJoin(siteFloors, eq(siteFloors.id, assets.floorId));
 
   const [{ total } = { total: 0 }] = await db
     .select({ total: count() })
@@ -159,7 +184,9 @@ export async function getAssetDetail(db: Db, customerId: number, id: number, tod
   const [amc] = asset.amcId
     ? await db.select({ contractNo: amcContracts.contractNo }).from(amcContracts).where(eq(amcContracts.id, asset.amcId))
     : [];
-  return { ...asset, warrantyStatus: warrantyStatus(asset.warrantyEnd, today), parent: parent ?? null, children, amcNo: amc?.contractNo ?? null };
+  const [floor] = asset.floorId ? await db.select({ name: siteFloors.name }).from(siteFloors).where(eq(siteFloors.id, asset.floorId)) : [];
+  const [project] = asset.erpProject ? await db.select({ name: erpProjects.projectName }).from(erpProjects).where(eq(erpProjects.name, asset.erpProject)) : [];
+  return { ...asset, warrantyStatus: warrantyStatus(asset.warrantyEnd, today), parent: parent ?? null, children, amcNo: amc?.contractNo ?? null, floorName: floor?.name ?? null, projectName: project?.name ?? null };
 }
 
 async function childCount(db: Db, id: number): Promise<number> {
@@ -187,6 +214,9 @@ const inputSchema = z.object({
   warrantyEnd: z.string().nullable().default(''),
   status: z.string().default('Active'),
   amcId: z.union([z.number(), z.string()]).nullable().optional(),
+  assetName: z.string().default(''),
+  floorId: z.union([z.number(), z.string()]).nullable().optional(),
+  remarks: z.string().default(''),
 });
 
 const toId = (v: unknown): number | null => {
@@ -232,20 +262,37 @@ async function validate(db: Db, customerId: number, raw: unknown, today: string,
 
   const brand = i.brand.trim();
   const modelNo = i.modelNo.trim();
-  const serialNo = i.serialNo.trim();
   const locationDetail = i.locationDetail.trim();
-  const erpnextItemCode = i.erpnextItemCode.trim();
-  const erpnextSo = i.erpnextSo.trim();
+  // Imported from an ERPNext Delivery Note: serial, item code and sales order stay as ERPNext has them
+  const fromDn = !!current?.erpDnItem;
+  const serialNo = fromDn ? current!.serialNo : i.serialNo.trim();
+  const erpnextItemCode = fromDn ? current!.erpnextItemCode : i.erpnextItemCode.trim();
+  const erpnextSo = fromDn ? current!.erpnextSo : i.erpnextSo.trim();
   const ipAddress = i.ipAddress.trim();
 
-  if (!brand) f.brand = 'Brand is required.';
+  // Assets imported from ERPNext may keep brand and model blank until someone fills them in
+  const imported = !!current && current.source !== 'Manual';
+  if (!brand && !imported) f.brand = 'Brand is required.';
   else if (brand.length > 80) f.brand = 'Brand can be at most 80 characters.';
-  if (!modelNo) f.modelNo = 'Model number is required.';
+  if (!modelNo && !imported) f.modelNo = 'Model number is required.';
   else if (modelNo.length > 80) f.modelNo = 'Model number can be at most 80 characters.';
   if (serialNo.length > 80) f.serialNo = 'Serial number can be at most 80 characters.';
   if (locationDetail.length > 200) f.locationDetail = 'Location can be at most 200 characters.';
   if (erpnextItemCode.length > 140) f.erpnextItemCode = 'Item code can be at most 140 characters.';
   if (erpnextSo.length > 140) f.erpnextSo = 'Sales order can be at most 140 characters.';
+  const assetName = i.assetName.trim();
+  const remarks = i.remarks.trim();
+  if (assetName.length > 200) f.assetName = 'Asset name can be at most 200 characters.';
+  if (remarks.length > 2000) f.remarks = 'Remarks can be at most 2000 characters.';
+  // Floor: one of the chosen site's floors
+  const floorId = toId(i.floorId);
+  if (floorId !== null) {
+    if (Number.isNaN(floorId) || !site) f.floorId = 'Choose a floor of the site.';
+    else {
+      const [fl] = await db.select({ id: siteFloors.id }).from(siteFloors).where(and(eq(siteFloors.id, floorId), eq(siteFloors.siteId, site.id))).limit(1);
+      if (!fl) f.floorId = 'Choose a floor of the selected site.';
+    }
+  }
   if (ipAddress && isIP(ipAddress) === 0) f.ipAddress = 'Enter a valid IP address, e.g. 192.168.1.64.';
 
   // Serial number: unique per brand, across all customers
@@ -323,6 +370,9 @@ async function validate(db: Db, customerId: number, raw: unknown, today: string,
     erpnextSo,
     warrantyEnd: warrantyEnd as string | null,
     status: i.status as Asset['status'],
+    assetName,
+    floorId,
+    remarks,
   };
 }
 
@@ -395,8 +445,12 @@ export async function assetCountsBySite(db: Db, siteIds: number[]): Promise<Map<
 /** Assets of one site, for choosing a parent asset. */
 export async function assetsOfSite(db: Db, customerId: number, siteId: number) {
   return db
-    .select({ id: assets.id, assetCode: assets.assetCode, category: assets.category, brand: assets.brand, modelNo: assets.modelNo, locationDetail: assets.locationDetail })
+    .select({
+      id: assets.id, assetCode: assets.assetCode, category: assets.category, brand: assets.brand, modelNo: assets.modelNo, locationDetail: assets.locationDetail,
+      serialNo: assets.serialNo, assetName: assets.assetName, itemCode: assets.erpnextItemCode, floorName: siteFloors.name,
+    })
     .from(assets)
+    .leftJoin(siteFloors, eq(siteFloors.id, assets.floorId))
     .where(and(eq(assets.customerId, customerId), eq(assets.siteId, siteId), isNull(assets.deletedAt)))
     .orderBy(asc(assets.assetCode));
 }

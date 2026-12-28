@@ -68,7 +68,7 @@ export function CustomerAssets() {
       )}
 
       <form className="filters" onSubmit={submit}>
-        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Code, serial, brand, model, IP or location" aria-label="Search assets" />
+        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Name, item code, serial, DN, brand, location" aria-label="Search assets" />
         <select value={siteId} onChange={(e) => update({ siteId: e.target.value })} aria-label="Site">
           <option value="">All sites</option>
           {sites.map((s) => (
@@ -88,6 +88,28 @@ export function CustomerAssets() {
           {meta?.optionsAll.assetStatuses.map((s) => (
             <option key={s}>{s}</option>
           ))}
+        </select>
+        {(list?.projects?.length ?? 0) > 0 && (
+          <select value={get('project')} onChange={(e) => update({ project: e.target.value })} aria-label="Project">
+            <option value="">All projects</option>
+            {list!.projects!.map((p) => (
+              <option key={p.name} value={p.name}>
+                {p.projectName ? `${p.projectName} (${p.name})` : p.name}
+              </option>
+            ))}
+            <option value="-">No project</option>
+          </select>
+        )}
+        <label className="filter-date">
+          <span className="muted small">Delivered</span>
+          <input type="date" value={get('deliveredFrom')} onChange={(e) => update({ deliveredFrom: e.target.value })} aria-label="Delivered from" />
+          <span className="muted small">to</span>
+          <input type="date" value={get('deliveredTo')} onChange={(e) => update({ deliveredTo: e.target.value })} aria-label="Delivered to" />
+        </label>
+        <select value={get('source')} onChange={(e) => update({ source: e.target.value })} aria-label="Source">
+          <option value="">Any source</option>
+          <option value="dn">From ERPNext Delivery Note</option>
+          <option value="manual">Added here</option>
         </select>
         <select value={get('warranty')} onChange={(e) => update({ warranty: e.target.value })} aria-label="Warranty">
           <option value="">Any warranty</option>
@@ -111,62 +133,91 @@ export function CustomerAssets() {
       </form>
 
       <div className="table-wrap">
-        <table>
+        <table className="cust-assets">
           <thead>
             <tr>
-              <th>Code</th>
-              <th>Category</th>
-              <th>Brand / Model</th>
+              <th>Asset</th>
+              <th>Item Code</th>
               <th>Serial No.</th>
+              <th>Delivery Note</th>
+              <th>Delivered</th>
+              <th>Project</th>
               <th>Site · Location</th>
-              <th>Warranty</th>
-              <th>AMC</th>
               <th>Status</th>
+              <th>Warranty · AMC</th>
+              <th aria-label="Actions" />
             </tr>
           </thead>
           <tbody>
             {!list && (
               <tr>
-                <td colSpan={8} className="empty">
+                <td colSpan={10} className="empty">
                   Loading…
                 </td>
               </tr>
             )}
             {list?.items.length === 0 && (
               <tr>
-                <td colSpan={8} className="empty">
+                <td colSpan={10} className="empty">
                   {queryString ? 'No assets match these filters.' : 'No assets yet for this customer.'}
                 </td>
               </tr>
             )}
             {list?.items.map((a) => (
               <tr key={a.id}>
-                <td className="mono">
-                  <Link to={`${base}/assets/${a.id}/edit`}>{a.assetCode}</Link>
-                </td>
-                <td>{a.category}</td>
                 <td>
-                  {a.brand} <span className="muted">{a.modelNo}</span>
-                  {a.parentCode && <div className="sub">under {a.parentCode}</div>}
+                  <Link to={`${base}/assets/${a.id}/edit`}>{a.assetName || a.itemName || [a.brand, a.modelNo].filter(Boolean).join(' ') || a.category}</Link>
+                  <div className="sub">
+                    <span className="mono">{a.assetCode}</span> · {a.category}
+                    {(a.brand || a.modelNo) && (a.assetName || a.itemName) ? ` · ${[a.brand, a.modelNo].filter(Boolean).join(' ')}` : ''}
+                    {a.parentCode && ` · under ${a.parentCode}`}
+                  </div>
                 </td>
-                <td className="mono">{a.serialNo || '—'}</td>
+                <td className="mono small">{a.erpnextItemCode || '—'}</td>
+                <td className="mono">
+                  {a.serialNo || (a.deliveredQty !== null ? <span className="muted">{`Qty ${Number(a.deliveredQty)} ${a.uom}`}</span> : '—')}
+                </td>
+                <td className="mono small">
+                  {a.erpDeliveryNote ? (
+                    list.erpUrl ? (
+                      <a href={`${list.erpUrl.replace(/\/$/, '')}/app/delivery-note/${encodeURIComponent(a.erpDeliveryNote)}`} target="_blank" rel="noreferrer" title="Open in ERPNext">
+                        {a.erpDeliveryNote}
+                      </a>
+                    ) : (
+                      a.erpDeliveryNote
+                    )
+                  ) : (
+                    <span className="muted">—</span>
+                  )}
+                </td>
+                <td className="small">{a.deliveryDate ? formatDate(a.deliveryDate) : <span className="muted">—</span>}</td>
+                <td className="small">{a.erpProject ? (a.projectName ? <span title={a.erpProject}>{a.projectName}</span> : <span className="mono">{a.erpProject}</span>) : <span className="muted">—</span>}</td>
                 <td>
                   {a.siteName}
-                  {(a.locationDetail || a.ipAddress) && (
+                  {(a.floorName || a.locationDetail || a.ipAddress) && (
                     <div className="sub">
-                      {a.locationDetail}
-                      {a.locationDetail && a.ipAddress ? ' · ' : ''}
+                      {[a.floorName, a.locationDetail].filter(Boolean).join(' · ')}
+                      {(a.floorName || a.locationDetail) && a.ipAddress ? ' · ' : ''}
                       {a.ipAddress && <span className="mono">{a.ipAddress}</span>}
                     </div>
                   )}
                 </td>
                 <td>
+                  <span className={`badge${a.status === 'Active' ? '' : a.status === 'Under repair' ? ' badge-amber' : ' badge-grey'}`}>{a.status}</span>
+                </td>
+                <td>
                   <WarrantyBadge status={a.warrantyStatus} />
                   {a.warrantyEnd && <div className="sub">{formatDate(a.warrantyEnd)}</div>}
+                  {a.amcNo && a.amcId && (
+                    <div className="sub mono">
+                      <Link to={`${base}/amc/${a.amcId}`}>{a.amcNo}</Link>
+                    </div>
+                  )}
                 </td>
-                <td className="mono">{a.amcNo && a.amcId ? <Link to={`${base}/amc/${a.amcId}`}>{a.amcNo}</Link> : <span className="muted">—</span>}</td>
-                <td>
-                  <span className={`badge${a.status === 'Active' ? '' : a.status === 'Under repair' ? ' badge-amber' : ' badge-grey'}`}>{a.status}</span>
+                <td className="nowrap">
+                  <Link to={`${base}/assets/${a.id}/edit`} className="link small">
+                    View / Edit
+                  </Link>
                 </td>
               </tr>
             ))}

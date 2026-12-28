@@ -140,6 +140,7 @@ import { createLiveRunoClient } from './runo/transport.js';
 import { latestSyncLog, runErpnextSync } from './erpnext/sync.js';
 import { listSyncLogs, syncSummary } from './erpnext/sync-log.js';
 import { retrySync, runSync } from './erpnext/sync-runner.js';
+import { dnLog, dnStatus, preview as dnPreview, saveDnSettings, startImport as dnStartImport, testDn } from './erpnext/dn-assets.js';
 import { getWoSettings, initialConfirm, initialPreview, initialPreviewCsv, inspectErpnext, retryFailed, retryTicket, reviewConflict, runWoSync, saveWoSettings, testOne, ticketSyncInfo, woHealth, woLog } from './erpnext/wo-sync.js';
 import { activeOptions, addOption, allOptions, deleteOption, listOptionSetup, reorderOptions, updateOption } from './options/options.service.js';
 import { HttpError, invalid, notFound } from './lib/errors.js';
@@ -181,6 +182,10 @@ const assetListSchema = z.object({
   warranty: z.enum(['in', 'expired', 'none']).optional().or(z.literal('').transform(() => undefined)),
   amcId: optionalId,
   amc: z.enum(['yes', 'no']).optional().or(z.literal('').transform(() => undefined)),
+  project: z.string().max(140).optional().or(z.literal('').transform(() => undefined)),
+  source: z.string().max(40).optional().or(z.literal('').transform(() => undefined)),
+  deliveredFrom: z.string().max(10).optional().or(z.literal('').transform(() => undefined)),
+  deliveredTo: z.string().max(10).optional().or(z.literal('').transform(() => undefined)),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
 });
 
@@ -364,6 +369,7 @@ export function apiRoutes(
     [/^\/customers\/\d+\/(amc|amc-options)/, 'AMC Contract', { GET: 'read', ...W }],
     [/^\/customers/, 'Customer', { GET: 'read' }],
     [/^\/sites/, 'Site', { GET: 'read' }],
+    [/^\/asset-import(\/|$)/, 'Asset', { GET: 'read', POST: 'create', PUT: 'create' }], // Admin only, checked below
     [/^\/assets/, 'Asset', { GET: 'read' }],
     [/^\/zones/, 'Zone', { GET: 'read', ...W }],
     [/^\/engineers/, 'Engineer', { GET: 'read', ...W }],
@@ -1140,11 +1146,30 @@ export function apiRoutes(
   api.get('/assets', async (req, res) => {
     const parsed = assetListSchema.safeParse(req.query);
     if (!parsed.success) throw badQuery(parsed.error);
-    res.json(await listAssets(db, { ...parsed.data, pageSize: 25 }, today()));
+    const list = await listAssets(db, { ...parsed.data, pageSize: 25 }, today());
+    // Project choices for the filter (one customer's assets)
+    const projects = parsed.data.customerId
+      ? (await db.execute<{ name: string; projectName: string | null; n: number }>(sql`select a.erp_project as name, p.project_name as "projectName", count(*)::int as n from assets a left join erp_projects p on p.name = a.erp_project where a.customer_id = ${parsed.data.customerId} and a.deleted_at is null and a.erp_project <> '' group by 1, 2 order by 1`)).rows
+      : [];
+    res.json({ ...list, projects, erpUrl: config.erpnext.url });
   });
 
   api.get('/customers/:customerId/sites/:siteId/assets', async (req, res) => {
     res.json(await assetsOfSite(db, id(req, 'customerId', 'Customer'), id(req, 'siteId', 'Site')));
+  });
+
+  // Work orders that named this asset (for the asset page and the Work Order asset picker)
+  api.get('/customers/:customerId/assets/:assetId/history', async (req, res) => {
+    const cid = id(req, 'customerId', 'Customer');
+    const aid = id(req, 'assetId', 'Asset');
+    const lv = req.access!.isAdmin ? 'all' : level(req.access!, 'Ticket', 'read');
+    if (!lv) return void res.json({ items: [], allowed: false });
+    const own = lv === 'own' ? sql`and (t.agent_id = ${req.user!.id} or t.created_by = ${req.user!.id})` : sql``;
+    const rows = await db.execute(sql`select t.id, t.ticket_no as "ticketNo", t.subject, t.status, t.created_at as "createdAt"
+      from ticket_assets ta join tickets t on t.id = ta.ticket_id join assets a on a.id = ta.asset_id
+      where ta.asset_id = ${aid} and a.customer_id = ${cid} and t.deleted_at is null ${own}
+      order by t.created_at desc limit 20`);
+    res.json({ items: rows.rows, allowed: true });
   });
 
   api.get('/customers/:customerId/assets/:assetId', async (req, res) => {
@@ -1490,6 +1515,37 @@ export function apiRoutes(
   const woAdmin = (req: Request, what: string) => {
     if (!req.access!.isAdmin) throw new HttpError(403, `Only an Admin can ${what}.`);
   };
+  // ---- ERPNext Delivery Note → Asset import (Admin) ----
+  const dnDeps = () => ({ db, erp: config.erpnext, fetchFn: erpnextFetch, sleep: erpnextSleep });
+  const dnAdmin = (req: Request) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Only an Admin can run the ERPNext asset import.');
+  };
+  const optCustomer = (v: unknown) => (v === undefined || v === null || v === '' ? null : Number(v));
+  api.get('/asset-import', async (req, res) => {
+    dnAdmin(req);
+    res.json({ ...(await dnStatus(db)), configured: !!(config.erpnext.url && config.erpnext.apiKey && config.erpnext.apiSecret), erpUrl: config.erpnext.url });
+  });
+  api.put('/asset-import/settings', async (req, res) => {
+    dnAdmin(req);
+    res.json(await saveDnSettings(db, req.body ?? {}));
+  });
+  api.post('/asset-import/preview', async (req, res) => {
+    dnAdmin(req);
+    res.json(await dnPreview(dnDeps(), { customerId: optCustomer(req.body?.customerId) }));
+  });
+  api.post('/asset-import/test', async (req, res) => {
+    dnAdmin(req);
+    res.json(await testDn(dnDeps(), req.body?.deliveryNote, req.user!.id));
+  });
+  api.post('/asset-import/run', async (req, res) => {
+    dnAdmin(req);
+    res.status(202).json(await dnStartImport(dnDeps(), { customerId: optCustomer(req.body?.customerId) }, req.user!.id));
+  });
+  api.get('/asset-import/log', async (req, res) => {
+    dnAdmin(req);
+    res.json(await dnLog(db, { action: req.query.action ? String(req.query.action) : undefined, q: req.query.q ? String(req.query.q) : undefined, page: Number(req.query.page) || 1 }));
+  });
+
   api.get('/tickets/:ticketId/erp-sync', async (req, res) => {
     const t = await getTicket(db, Number(req.params.ticketId));
     if (!canOnTicket(req.access!, req.user!.id, t, 'read')) throw notFound('Ticket');

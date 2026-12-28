@@ -39,6 +39,7 @@ const Account = lazy(() => import('./pages/Account').then((m) => ({ default: m.A
 const UserList = lazy(() => import('./pages/UserList').then((m) => ({ default: m.UserList })));
 const AssetForm = lazy(() => import('./pages/AssetForm').then((m) => ({ default: m.AssetForm })));
 const AssetList = lazy(() => import('./pages/AssetList').then((m) => ({ default: m.AssetList })));
+const AssetImport = lazy(() => import('./pages/AssetImport').then((m) => ({ default: m.AssetImport })));
 const ContactForm = lazy(() => import('./pages/ContactForm').then((m) => ({ default: m.ContactForm })));
 const EngineerForm = lazy(() => import('./pages/EngineerForm').then((m) => ({ default: m.EngineerForm })));
 const EngineerList = lazy(() => import('./pages/EngineerList').then((m) => ({ default: m.EngineerList })));
@@ -242,6 +243,7 @@ export function App() {
           </Route>
           <Route path="/sites" element={page(<SiteList />)} />
           <Route path="/assets" element={page(<AssetList />)} />
+          <Route path="/assets/erp-import" element={page(<AssetImport />)} />
           <Route path="/engineers" element={page(<EngineerList />)} />
           <Route path="/engineers/new" element={page(<EngineerForm />)} />
           <Route path="/engineers/:engineerId/edit" element={page(<EngineerForm />)} />
