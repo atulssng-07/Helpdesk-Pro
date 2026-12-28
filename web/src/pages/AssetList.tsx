@@ -2,6 +2,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { api, ApiError, formatDate, getMeta, type AssetList as ListData, type Meta } from '../api';
+import { useAuth } from '../App';
 
 export function WarrantyBadge({ status }: { status: string | null }) {
   if (!status) return <span className="muted">—</span>;
@@ -9,6 +10,7 @@ export function WarrantyBadge({ status }: { status: string | null }) {
 }
 
 export function AssetList() {
+  const isAdmin = !!useAuth().user?.isAdmin;
   const [params, setParams] = useSearchParams();
   const get = (k: string) => params.get(k) ?? '';
   const q = get('q');
@@ -57,6 +59,11 @@ export function AssetList() {
           <h1>Assets</h1>
           <p className="muted">Equipment at customer sites. Add an asset from its customer's page.</p>
         </div>
+        {isAdmin && (
+          <Link to="/assets/erp-import" className="btn btn-secondary">
+            Import from ERPNext
+          </Link>
+        )}
       </div>
 
       {error && (

@@ -231,7 +231,8 @@ export async function customer360(db: Db, customerId: number, query: Record<stri
   const assetsGroup: ConnectionGroup = { key: 'assets', label: 'Assets & Coverage', items: [] };
   if (a.isAdmin || can(a, 'Asset', 'read')) {
     const r = (await db.execute(sql`
-      select count(*)::int as total, count(*) filter (where s.warranty_end is not null and s.warranty_end >= ${today}::date)::int as warranty
+      select count(*)::int as total, count(*) filter (where s.warranty_end is not null and s.warranty_end >= ${today}::date)::int as warranty,
+        count(*) filter (where s.erp_delivery_note is not null)::int as delivered
       from assets s where s.customer_id = ${C} and s.deleted_at is null ${f.siteId ? sql`and s.site_id = ${f.siteId}` : sql``}`)).rows[0] as Record<string, unknown>;
     kpis.push(
       { key: 'assets', label: 'Assets', value: num(r.total), period: false, icon: 'box', hint: 'All assets recorded for the customer.', href: `${base}/assets` },
@@ -240,6 +241,7 @@ export async function customer360(db: Db, customerId: number, query: Record<stri
     assetsGroup.items.push(
       { key: 'assets', label: 'Assets', count: num(r.total), href: `${base}/assets`, addHref: a.isAdmin || can(a, 'Asset', 'create') ? `${base}/assets/new` : undefined },
       { key: 'warranty', label: 'Warranty-covered Assets', count: num(r.warranty), href: `${base}/assets` },
+      { key: 'delivered', label: 'From ERPNext Delivery Notes', count: num(r.delivered), href: `${base}/assets?source=dn` },
     );
   }
   if (a.isAdmin || can(a, 'Serial Number', 'read')) {

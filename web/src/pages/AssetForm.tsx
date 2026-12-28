@@ -23,11 +23,15 @@ type Form = {
   warrantyEnd: string;
   status: string;
   amcId: string;
+  assetName: string;
+  floorId: string;
+  remarks: string;
 };
 
 const EMPTY: Form = {
   siteId: '', category: '', erpnextItemCode: '', brand: '', modelNo: '', serialNo: '', locationDetail: '',
   parentAssetId: '', ipAddress: '', installedOn: '', erpnextSo: '', warrantyEnd: '', status: 'Active', amcId: '',
+  assetName: '', floorId: '', remarks: '',
 };
 
 function AssetFormInner() {
@@ -42,6 +46,7 @@ function AssetFormInner() {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [asset, setAsset] = useState<Asset | null>(null);
   const [siteAssets, setSiteAssets] = useState<AssetBrief[]>([]);
+  const [floors, setFloors] = useState<{ id: number; name: string; isActive: boolean }[]>([]);
   const [amcOptions, setAmcOptions] = useState<AmcOption[]>([]);
   const [form, setForm] = useState<Form>({ ...EMPTY, siteId: search.get('siteId') ?? '' });
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -73,6 +78,7 @@ function AssetFormInner() {
             parentAssetId: a.parentAssetId ? String(a.parentAssetId) : '', ipAddress: a.ipAddress,
             installedOn: a.installedOn ?? '', erpnextSo: a.erpnextSo, warrantyEnd: a.warrantyEnd ?? '', status: a.status,
             amcId: a.amcId ? String(a.amcId) : '',
+            assetName: a.assetName ?? '', floorId: a.floorId ? String(a.floorId) : '', remarks: a.remarks ?? '',
           });
         }
       })
@@ -87,9 +93,19 @@ function AssetFormInner() {
       .catch(() => setSiteAssets([]));
   }, [customerId, form.siteId]);
 
+  // Floor choices = floors of the chosen site
+  useEffect(() => {
+    if (!form.siteId) return setFloors([]);
+    api<{ id: number; name: string; isActive: boolean }[]>('GET', `/customers/${customerId}/sites/${form.siteId}/floors`)
+      .then(setFloors)
+      .catch(() => setFloors([]));
+  }, [customerId, form.siteId]);
+
   const set = (key: keyof Form, value: string) => setForm((f) => ({ ...f, [key]: value }));
 
-  const changeSite = (value: string) => setForm((f) => ({ ...f, siteId: value, parentAssetId: '' }));
+  const changeSite = (value: string) => setForm((f) => ({ ...f, siteId: value, parentAssetId: '', floorId: '' }));
+  const fromDn = !!asset?.erpDnItem;
+  const imported = !!asset && asset.source !== 'Manual';
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -101,6 +117,7 @@ function AssetFormInner() {
       siteId: form.siteId ? Number(form.siteId) : null,
       parentAssetId: form.parentAssetId ? Number(form.parentAssetId) : null,
       amcId: form.amcId ? Number(form.amcId) : null,
+      floorId: form.floorId ? Number(form.floorId) : null,
     };
     try {
       if (editing) await api('PUT', `/customers/${customerId}/assets/${assetId}`, body);
@@ -139,12 +156,12 @@ function AssetFormInner() {
       </p>
     ) : null;
 
-  const text = (key: keyof Form, label: string, opts: { required?: boolean; placeholder?: string; max?: number; hint?: string } = {}) => (
+  const text = (key: keyof Form, label: string, opts: { required?: boolean; placeholder?: string; max?: number; hint?: string; readOnly?: boolean } = {}) => (
     <div className="field">
       <label htmlFor={key}>
         {label} {opts.required && <span className="req">*</span>}
       </label>
-      <input type="text" maxLength={opts.max ?? 80} placeholder={opts.placeholder} value={form[key]} onChange={(e) => set(key, e.target.value)} {...a11y(key)} />
+      <input type="text" maxLength={opts.max ?? 80} placeholder={opts.placeholder} value={form[key]} readOnly={opts.readOnly} title={opts.readOnly ? 'From the ERPNext Delivery Note' : undefined} onChange={(e) => set(key, e.target.value)} {...a11y(key)} />
       {opts.hint && <p className="hint">{opts.hint}</p>}
       {err(key)}
     </div>
@@ -198,6 +215,52 @@ function AssetFormInner() {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {editing && asset?.erpDeliveryNote && (
+        <div className="card asset-erp">
+          <h2>
+            From ERPNext Delivery Note <span className="badge badge-grey">read-only</span>
+          </h2>
+          <dl className="kv">
+            <dt>Delivery Note</dt>
+            <dd className="mono">{asset.erpDeliveryNote}</dd>
+            <dt>Delivered</dt>
+            <dd>
+              {formatDate(asset.deliveryDate)}
+              {asset.deliveredQty !== null && ` · Qty ${Number(asset.deliveredQty)} ${asset.uom}`}
+            </dd>
+            <dt>Item</dt>
+            <dd>
+              <span className="mono">{asset.erpnextItemCode}</span> {asset.itemName}
+              {asset.itemGroup && <span className="muted"> · {asset.itemGroup}</span>}
+            </dd>
+            {asset.description && asset.description !== asset.itemName && (
+              <>
+                <dt>Description</dt>
+                <dd className="small">{asset.description.replace(/<[^>]+>/g, ' ')}</dd>
+              </>
+            )}
+            {asset.batchNo && (
+              <>
+                <dt>Batch</dt>
+                <dd className="mono">{asset.batchNo}</dd>
+              </>
+            )}
+            {asset.erpProject && (
+              <>
+                <dt>Project</dt>
+                <dd>
+                  {asset.projectName ? `${asset.projectName} ` : ''}
+                  <span className="mono muted">{asset.erpProject}</span>
+                </dd>
+              </>
+            )}
+            <dt>Last read</dt>
+            <dd className="small muted">{asset.erpSyncedAt ? new Date(asset.erpSyncedAt).toLocaleString('en-IN') : '—'}</dd>
+          </dl>
+          <p className="hint">These come from ERPNext and refresh on each import. Everything in the form below is managed here and is never overwritten by the import.</p>
         </div>
       )}
 
@@ -261,14 +324,16 @@ function AssetFormInner() {
           </div>
         </div>
 
+        {text('assetName', 'Asset Name', { max: 200, placeholder: imported ? asset?.itemName : 'e.g. Main gate camera', hint: imported ? 'Starts as the ERPNext item name. Change it here as you like.' : undefined })}
+
         <div className="field-row">
-          {text('brand', 'Brand', { required: true, placeholder: 'e.g. Hikvision' })}
-          {text('modelNo', 'Model No.', { required: true, placeholder: 'e.g. DS-2CD1023G0' })}
+          {text('brand', 'Brand', { required: !imported, placeholder: 'e.g. Hikvision', hint: imported && !form.brand ? 'Not in ERPNext. Fill in when known.' : undefined })}
+          {text('modelNo', 'Model No.', { required: !imported, placeholder: 'e.g. DS-2CD1023G0' })}
         </div>
 
         <div className="field-row">
-          {text('serialNo', 'Serial No.', { hint: 'Unique per brand. Leave empty if not known.' })}
-          {text('erpnextItemCode', 'ERPNext Item Code', { max: 140 })}
+          {text('serialNo', 'Serial No.', { hint: fromDn ? 'From the ERPNext Delivery Note.' : 'Unique per brand. Leave empty if not known.', readOnly: fromDn })}
+          {text('erpnextItemCode', 'ERPNext Item Code', { max: 140, readOnly: fromDn })}
         </div>
         {canSerials && form.serialNo.trim() && (
           <p className="hint">
@@ -276,7 +341,23 @@ function AssetFormInner() {
           </p>
         )}
 
-        {text('locationDetail', 'Location in Site', { max: 200, placeholder: 'e.g. Block A, 2nd floor, gate 3' })}
+        <div className="field-row">
+          <div className="field">
+            <label htmlFor="floorId">Floor</label>
+            <select value={form.floorId} onChange={(e) => set('floorId', e.target.value)} disabled={!form.siteId} {...a11y('floorId')}>
+              <option value="">{!form.siteId ? 'Choose a site first' : floors.length ? '— Not set —' : 'No floors set for this site'}</option>
+              {floors
+                .filter((f) => f.isActive || String(f.id) === form.floorId)
+                .map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.name}
+                  </option>
+                ))}
+            </select>
+            {err('floorId')}
+          </div>
+          {text('locationDetail', 'Installation Location', { max: 200, placeholder: 'e.g. Block A, gate 3, rack 2' })}
+        </div>
 
         <div className="field-row">
           <div className="field">
@@ -301,7 +382,7 @@ function AssetFormInner() {
             <input type="date" max={meta?.today} value={form.installedOn} onChange={(e) => set('installedOn', e.target.value)} {...a11y('installedOn')} />
             {err('installedOn')}
           </div>
-          {text('erpnextSo', 'ERPNext Sales Order', { max: 140, placeholder: 'Order it was supplied under' })}
+          {text('erpnextSo', 'ERPNext Sales Order', { max: 140, placeholder: 'Order it was supplied under', readOnly: fromDn })}
         </div>
 
         <div className="field-row">
@@ -342,6 +423,12 @@ function AssetFormInner() {
                 : 'No contract in force covers this site and category.'}
           </p>
           {err('amcId')}
+        </div>
+
+        <div className="field">
+          <label htmlFor="remarks">Internal Remarks</label>
+          <textarea id="remarks" rows={3} maxLength={2000} value={form.remarks} onChange={(e) => set('remarks', e.target.value)} className={fields.remarks ? 'invalid' : undefined} />
+          {err('remarks')}
         </div>
 
         <div className="form-actions">

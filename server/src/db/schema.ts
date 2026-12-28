@@ -266,10 +266,31 @@ export const assets = pgTable(
     // The AMC contract covering this asset (module 1.5)
     amcId: bigint('amc_id', { mode: 'number' }).references((): AnyPgColumn => amcContracts.id, { onDelete: 'restrict' }),
     status: varchar('status', { length: 20 }).notNull().default('Active'),
+    // Where the asset came from: Manual | ERPNext Delivery Note
+    source: varchar('source', { length: 30 }).notNull().default('Manual'),
+    // Name shown in HelpDesk Pro (starts as the ERPNext item name; editable here)
+    assetName: varchar('asset_name', { length: 200 }).notNull().default(''),
+    floorId: bigint('floor_id', { mode: 'number' }).references(() => siteFloors.id, { onDelete: 'set null' }),
+    remarks: text('remarks').notNull().default(''),
+    // ---- From the ERPNext Delivery Note (refreshed by the import; never edited here) ----
+    itemName: varchar('item_name', { length: 200 }).notNull().default(''),
+    itemGroup: varchar('item_group', { length: 140 }).notNull().default(''),
+    description: text('description').notNull().default(''),
+    batchNo: varchar('batch_no', { length: 140 }).notNull().default(''),
+    deliveredQty: numeric('delivered_qty', { precision: 14, scale: 3, mode: 'number' }),
+    uom: varchar('uom', { length: 40 }).notNull().default(''),
+    erpDeliveryNote: varchar('erp_delivery_note', { length: 140 }),
+    erpDnItem: varchar('erp_dn_item', { length: 140 }),
+    deliveryDate: date('delivery_date', { mode: 'string' }),
+    erpProject: varchar('erp_project', { length: 140 }).notNull().default(''),
+    erpSyncedAt: timestamp('erp_synced_at', { withTimezone: true }),
     ...audit,
   },
   (t) => [
     index('assets_customer_idx').on(t.customerId),
+    index('assets_dn_idx').on(t.erpDeliveryNote),
+    // One asset per Delivery Note row and serial number (blank serial: one per row). Removed assets count too.
+    uniqueIndex('assets_dn_row_serial').on(t.erpDnItem, sql`lower(${t.serialNo})`).where(sql`${t.erpDnItem} is not null`),
     index('assets_site_idx').on(t.siteId),
     index('assets_parent_idx').on(t.parentAssetId),
     index('assets_category_idx').on(t.category),
@@ -1961,6 +1982,28 @@ export const erpSerials = pgTable(
     index('erp_serials_item_idx').on(t.itemCode),
     index('erp_serials_so_idx').on(t.salesOrder),
   ],
+);
+
+/** ERPNext Delivery Note → Asset import: one row per delivered item (or serial) per run. */
+export const erpDnAssetLog = pgTable(
+  'erp_dn_asset_log',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    runId: varchar('run_id', { length: 40 }).notNull(),
+    mode: varchar('mode', { length: 20 }).notNull(), // test | import | schedule
+    deliveryNote: varchar('delivery_note', { length: 140 }).notNull().default(''),
+    dnItem: varchar('dn_item', { length: 140 }).notNull().default(''),
+    itemCode: varchar('item_code', { length: 140 }).notNull().default(''),
+    serialNo: varchar('serial_no', { length: 140 }).notNull().default(''),
+    erpCustomer: varchar('erp_customer', { length: 255 }).notNull().default(''),
+    customerId: bigint('customer_id', { mode: 'number' }).references(() => customers.id, { onDelete: 'set null' }),
+    assetId: bigint('asset_id', { mode: 'number' }).references(() => assets.id, { onDelete: 'set null' }),
+    action: varchar('action', { length: 20 }).notNull(), // created | updated | existing | skipped | attention | failed
+    message: text('message').notNull().default(''),
+    byUser: integer('by_user'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('erp_dn_asset_log_run_idx').on(t.runId), index('erp_dn_asset_log_dn_idx').on(t.deliveryNote), index('erp_dn_asset_log_created_idx').on(t.createdAt)],
 );
 
 /** Customer-wise fetches from ERPNext: when, how many, what went wrong. */

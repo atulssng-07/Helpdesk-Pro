@@ -234,11 +234,29 @@ export type AssetRow = {
   parentCode: string | null;
   amcId: number | null;
   amcNo: string | null;
+  source: string;
+  assetName: string;
+  itemName: string;
+  erpnextItemCode: string;
+  erpDeliveryNote: string | null;
+  deliveryDate: string | null;
+  deliveredQty: number | null;
+  uom: string;
+  erpProject: string;
+  projectName: string | null;
+  floorName: string | null;
 };
 
-export type AssetList = { items: AssetRow[]; page: number; pageSize: number; total: number; pages: number };
+export type AssetList = {
+  items: AssetRow[]; page: number; pageSize: number; total: number; pages: number;
+  projects?: { name: string; projectName: string | null; n: number }[];
+  erpUrl?: string;
+};
 
-export type AssetBrief = { id: number; assetCode: string; category: string; brand: string; modelNo: string; locationDetail: string };
+export type AssetBrief = {
+  id: number; assetCode: string; category: string; brand: string; modelNo: string; locationDetail: string;
+  serialNo?: string; assetName?: string; itemCode?: string; floorName?: string | null;
+};
 
 export type Asset = {
   id: number;
@@ -262,6 +280,23 @@ export type Asset = {
   children: AssetBrief[];
   amcId: number | null;
   amcNo: string | null;
+  source: string;
+  assetName: string;
+  floorId: number | null;
+  floorName: string | null;
+  remarks: string;
+  itemName: string;
+  itemGroup: string;
+  description: string;
+  batchNo: string;
+  deliveredQty: number | null;
+  uom: string;
+  erpDeliveryNote: string | null;
+  erpDnItem: string | null;
+  deliveryDate: string | null;
+  erpProject: string;
+  projectName: string | null;
+  erpSyncedAt: string | null;
 };
 
 export const formatDate = (iso: string | null) =>

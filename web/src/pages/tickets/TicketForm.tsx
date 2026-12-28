@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import {
   api,
+  formatDate,
   ApiError,
   formatDateTime,
   getMeta,
@@ -89,6 +90,18 @@ export function TicketForm() {
   const [customerId, setCustomerId] = useState<number | null>(params.get('customerId') ? Number(params.get('customerId')) : null);
   const [customer, setCustomer] = useState<CustomerDetailData | null>(null);
   const [siteAssets, setSiteAssets] = useState<AssetBrief[]>([]);
+  const [assetFind, setAssetFind] = useState('');
+  const [assetHist, setAssetHist] = useState<{ id: number; items: { id: number; ticketNo: string; subject: string; status: string; createdAt: string }[] | null } | null>(null);
+  const toggleAssetHistory = async (assetId: number) => {
+    if (assetHist?.id === assetId) return setAssetHist(null);
+    setAssetHist({ id: assetId, items: null });
+    try {
+      const r = await api<{ items: { id: number; ticketNo: string; subject: string; status: string; createdAt: string }[] }>('GET', `/customers/${customerId}/assets/${assetId}/history`);
+      setAssetHist({ id: assetId, items: r.items.filter((x) => String(x.id) !== String(ticketId ?? '')) });
+    } catch {
+      setAssetHist({ id: assetId, items: [] });
+    }
+  };
   const [coverage, setCoverage] = useState<CoverageInfo | null>(null);
   const [serialCheck, setSerialCheck] = useState<SerialCheck | null>(null);
   const canSerials = useCan('Serial Number', 'read');
@@ -642,20 +655,54 @@ export function TicketForm() {
             <legend>Asset(s) Affected</legend>
             {!form.siteId && <p className="hint">Choose the site to see its assets.</p>}
             {form.siteId && siteAssets.length === 0 && <p className="hint">No assets registered at this site.</p>}
+            {siteAssets.length > 6 && (
+              <input type="search" className="asset-find" value={assetFind} onChange={(e) => setAssetFind(e.target.value)} placeholder="Find by serial no., name, item code or location" aria-label="Find asset" />
+            )}
             <div className="check-grid">
-              {siteAssets.map((a) => (
-                <label key={a.id} className="check-item">
-                  <input
-                    type="checkbox"
-                    checked={form.assetIds.includes(a.id)}
-                    onChange={() => set('assetIds', form.assetIds.includes(a.id) ? form.assetIds.filter((x) => x !== a.id) : [...form.assetIds, a.id])}
-                  />
-                  <span>
-                    <span className="mono">{a.assetCode}</span> {a.category} · {a.brand} {a.modelNo}
-                    {a.locationDetail && <span className="muted small"> – {a.locationDetail}</span>}
-                  </span>
-                </label>
-              ))}
+              {siteAssets
+                .filter((a) => {
+                  const f = assetFind.trim().toLowerCase();
+                  if (!f || form.assetIds.includes(a.id)) return true;
+                  return [a.assetCode, a.serialNo, a.assetName, a.itemCode, a.brand, a.modelNo, a.locationDetail, a.floorName].some((x) => (x ?? '').toLowerCase().includes(f));
+                })
+                .map((a) => (
+                  <div key={a.id} className="check-item asset-pick">
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={form.assetIds.includes(a.id)}
+                        onChange={() => set('assetIds', form.assetIds.includes(a.id) ? form.assetIds.filter((x) => x !== a.id) : [...form.assetIds, a.id])}
+                      />
+                      <span>
+                        <b>{a.assetName || [a.brand, a.modelNo].filter(Boolean).join(' ') || a.category}</b>
+                        {a.serialNo && <span className="mono small"> · S/N {a.serialNo}</span>}
+                        <span className="muted small">
+                          {' '}
+                          · <span className="mono">{a.assetCode}</span>
+                          {a.itemCode && <> · <span className="mono">{a.itemCode}</span></>}
+                          {(a.floorName || a.locationDetail) && ` · ${[a.floorName, a.locationDetail].filter(Boolean).join(', ')}`}
+                        </span>
+                      </span>
+                    </label>
+                    <button type="button" className="link-btn small" onClick={() => void toggleAssetHistory(a.id)} aria-expanded={assetHist?.id === a.id}>
+                      History
+                    </button>
+                    {assetHist?.id === a.id && (
+                      <ul className="asset-hist small">
+                        {assetHist.items === null && <li className="muted">Loading…</li>}
+                        {assetHist.items?.length === 0 && <li className="muted">No earlier work orders for this asset.</li>}
+                        {assetHist.items?.map((h) => (
+                          <li key={h.id}>
+                            <Link to={`/tickets/${h.id}`} target="_blank" className="mono">
+                              {h.ticketNo}
+                            </Link>{' '}
+                            {h.subject} <span className="muted">· {h.status} · {formatDate(h.createdAt.slice(0, 10))}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
             </div>
             {err('assetIds')}
           </fieldset>
