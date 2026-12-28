@@ -2473,3 +2473,12 @@ td.empty { text-align: left; color: var(--muted); }
 }
 .shell.collapsed .sidebar-parent { justify-content: center; padding: 10px 0; }
 .shell.collapsed .sidebar-parent span { display: none; }
+.erpwo-fields td, .erpwo-fields th { white-space: nowrap; }
+.erpwo-notes { margin: 6px 0 0; padding-left: 18px; color: var(--muted, #666); }
+.erpwo-map-table { max-width: 520px; margin-top: 8px; }
+.erpwo-map-table select, .erpwo-map-table input { width: 100%; }
+.erpwo-test { margin-top: 8px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border, #ddd); font-size: var(--ctl-fs); }
+.erpwo-test.ok { border-color: #9bd3a9; background: #f1faf3; }
+.erpwo-test.bad { border-color: #f0b4b4; background: #fdf3f3; }
+.erpwo-test ul { margin: 6px 0 0; padding-left: 4px; list-style: none; }
+.erpwo-test li.bad { color: #b42318; }

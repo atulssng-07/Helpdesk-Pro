@@ -1,27 +1,27 @@
 /**
- * Two-way work order sync with ERPNext — Phase 1: HelpDesk Pro → ERPNext Maintenance Visit.
+ * HelpDesk Pro → ERPNext Maintenance Visit sync, using only the THREE custom fields that
+ * already exist in ERPNext (no other field is ever created or changed there):
  *
- * One HelpDesk Pro work order = one ERPNext Maintenance Visit. The link is permanent:
- *   tickets.erp_mv_name (unique)  ↔  Maintenance Visit.custom_hdp_work_order (the WO number).
- * Before creating a visit we look for one that already carries the WO number, so a retry,
- * a crash between "created in ERPNext" and "saved here", or a double run never makes two.
+ *   custom_fsm_work_order_id  ← the work order's unique HelpDesk Pro ID (tickets.id) — the cross-system key
+ *   custom_fsm_work_order_no  ← the visible number, exactly as generated (TKT-… or WO-…, never renamed)
+ *   custom_fsm_status         ← the work order status, through an explicit, admin-checked mapping
  *
- * Change detection: the fields we send are built from the database and hashed. A different
- * hash = something changed in HelpDesk Pro (status, engineer, visit date, charge…), however
- * it changed. The worker runs every 2 minutes and right after any change; ERPNext being down
- * never blocks work here — the visit is sent when ERPNext is back (retry with back-off).
+ * Everything else goes into standard Maintenance Visit fields (customer, contact, address, date,
+ * completion status, Purposes row: Sales Person, serial no, description, work done).
  *
- * Maintenance Visit rules (ERPNext v15): customer, company, date, completion status,
- * maintenance type and one Purposes row (Sales Person + Work Done) are required; it is
- * submittable. The visit stays Draft while the work order is open and is submitted when the
- * work order is Resolved or Closed. Our custom fields are "Allow on Submit", so later
- * changes (Resolved → Closed, a reopen) still reach the submitted visit.
+ * One work order = one visit. Before creating, ERPNext is searched by custom_fsm_work_order_id;
+ * a single match is updated, several matches stop and are reported. A visit carrying this work
+ * order's number with another ID, or carrying the work order's Zoho FSM ID, is reported for
+ * review — never linked or overwritten automatically.
  *
- * Ownership (Phase 1): for work orders created in HelpDesk Pro, HelpDesk Pro owns every
- * field it sends. If someone changed one of them in ERPNext since our last write, the
- * HelpDesk Pro value is applied, the ERPNext value is kept in the sync log and the row is
- * flagged as a conflict for an administrator to review — never a silent overwrite.
- * ERPNext fields we do not send are never touched. The Customer master is never written.
+ * "Check ERPNext" reads the Maintenance Visit definition (field types, Select options, Allow on
+ * Submit) and stores it; nothing is sent until the three fields are confirmed, every HelpDesk
+ * status has an allowed ERPNext option, and one real "test work order" passed.
+ *
+ * Change detection: the fields we send are hashed; a different hash = something changed here.
+ * The worker runs every 2 minutes and right after any change; ERPNext being down never blocks
+ * work here (retry with back-off). Conflicts (our fields changed in ERPNext since our last write)
+ * are applied by the ownership rule (HelpDesk Pro owns them) and logged for review, never silent.
  */
 import { createHash } from 'node:crypto';
 import { and, eq, sql, type SQL } from 'drizzle-orm';
@@ -29,14 +29,34 @@ import type { Db } from '../db/client.js';
 import type { ErpnextSettings } from '../config.js';
 import { appSettings, erpWoSyncLog, TICKET_STATUSES } from '../db/schema.js';
 import { ErpnextClient, ErpnextError, ErpnextWriteError, type FetchFn } from './client.js';
-import { erpnextDateTime } from './sync.js';
 import { HttpError } from '../lib/errors.js';
 
 export const MV = 'Maintenance Visit';
+const PURPOSE = 'Maintenance Visit Purpose';
 const BATCH = 60;
+export const FSM_FIELDS = ['custom_fsm_work_order_id', 'custom_fsm_work_order_no', 'custom_fsm_status'] as const;
+type FsmField = (typeof FSM_FIELDS)[number];
+const ID_TYPES = new Set(['Data', 'Int', 'Small Text']);
+const NO_TYPES = new Set(['Data', 'Small Text']);
+const STATUS_TYPES = new Set(['Select', 'Data']);
 
 // ---------------------------------------------------------------- settings
 
+type ErpField = { fieldname: string; exists: boolean; label: string; fieldtype: string; options: string[]; allowOnSubmit: boolean; unique: boolean; reqd: boolean };
+export type Inspection = {
+  checkedAt: string;
+  fields: Record<FsmField, ErpField>;
+  /** Standard fields found on Maintenance Visit / its Purposes table (we only fill fields that exist). */
+  standard: { project: boolean; customerAddress: boolean; contactPerson: boolean; contactMobile: boolean; customerFeedback: boolean; mntcTime: boolean };
+  purpose: { serialNo: boolean; itemCode: boolean; servicePerson: boolean; description: boolean; workDone: boolean };
+  /** Blocking: the sync cannot run until these are fixed in ERPNext. */
+  problems: string[];
+  /** Not blocking, but worth knowing. */
+  notes: string[];
+  ok: boolean;
+  source: 'doctype' | 'custom-field-list';
+};
+export type SubmitOn = 'never' | 'resolved' | 'closed';
 export type WoSettings = {
   enabled: boolean;
   /** Work orders created from this moment are sent; older ones only after the initial sync. */
@@ -45,11 +65,16 @@ export type WoSettings = {
   /** Sales Person used when the engineer has none in ERPNext (the Purposes row needs one). */
   salesPerson: string;
   maintenanceType: 'Breakdown' | 'Unscheduled';
-  fieldsReadyAt: string | null;
+  inspection: Inspection | null;
+  /** HelpDesk status → custom_fsm_status option. Only exact matches are filled in automatically. */
+  statusMap: Record<string, string>;
+  submitOn: SubmitOn;
+  testPassedAt: string | null;
+  testTicketId: number | null;
 };
 export type WoState = { lastRunAt: string | null; lastSuccessAt: string | null; connectionOk: boolean | null; connectionMessage: string };
 
-const DEFAULTS: WoSettings = { enabled: false, syncFrom: null, company: '', salesPerson: '', maintenanceType: 'Breakdown', fieldsReadyAt: null };
+const DEFAULTS: WoSettings = { enabled: false, syncFrom: null, company: '', salesPerson: '', maintenanceType: 'Breakdown', inspection: null, statusMap: {}, submitOn: 'never', testPassedAt: null, testTicketId: null };
 const STATE0: WoState = { lastRunAt: null, lastSuccessAt: null, connectionOk: null, connectionMessage: '' };
 
 async function readJson<T>(db: Db, key: string, dflt: T): Promise<T> {
@@ -69,16 +94,81 @@ export const getWoSettings = (db: Db) => readJson<WoSettings>(db, 'erp_wo_sync',
 export const getWoState = (db: Db) => readJson<WoState>(db, 'erp_wo_sync_state', STATE0);
 const setWoState = async (db: Db, patch: Partial<WoState>) => writeJson(db, 'erp_wo_sync_state', { ...(await getWoState(db)), ...patch });
 
+// ---------------------------------------------------------------- status mapping (central)
+
+/** The ERPNext options for custom_fsm_status (null = free text, any value allowed). */
+function statusOptions(s: WoSettings): string[] | null {
+  const f = s.inspection?.fields.custom_fsm_status;
+  if (!f || f.fieldtype !== 'Select') return null;
+  return f.options.filter((o) => o !== '');
+}
+
+/** The mapping in force: the saved choice when it is still a valid option, else an exact (case-insensitive) match, else ''. */
+export function effectiveStatusMap(s: WoSettings): Record<string, string> {
+  const opts = statusOptions(s);
+  const out: Record<string, string> = {};
+  for (const st of TICKET_STATUSES) {
+    if (!opts) out[st] = s.statusMap[st] || st; // free-text field: the status as it is unless mapped
+    else {
+      const saved = s.statusMap[st];
+      out[st] = saved && opts.includes(saved) ? saved : (opts.find((o) => o.toLowerCase() === st.toLowerCase()) ?? '');
+    }
+  }
+  return out;
+}
+const unmapped = (s: WoSettings) => Object.entries(effectiveStatusMap(s)).filter(([, v]) => !v).map(([k]) => k);
+
+export function completionStatus(status: string) {
+  return status === 'Resolved' || status === 'Closed' ? 'Fully Completed' : 'Partially Completed';
+}
+function shouldSubmit(s: WoSettings, status: string) {
+  if (s.submitOn === 'resolved') return status === 'Resolved' || status === 'Closed';
+  if (s.submitOn === 'closed') return status === 'Closed';
+  return false;
+}
+
+/** Everything still missing before the sync may be switched on (empty = ready). */
+export function readiness(s: WoSettings) {
+  const missing: string[] = [];
+  if (!s.inspection) missing.push('Check ERPNext (read the Maintenance Visit fields)');
+  else if (!s.inspection.ok) missing.push(`fix in ERPNext: ${s.inspection.problems.join('; ')}`);
+  if (!s.company) missing.push('choose the company');
+  if (!s.salesPerson) missing.push('choose the default Sales Person');
+  const um = s.inspection ? unmapped(s) : [];
+  if (um.length) missing.push(`choose an ERPNext status for: ${um.join(', ')}`);
+  return missing;
+}
+
 export async function saveWoSettings(db: Db, raw: Record<string, unknown>) {
   const cur = await getWoSettings(db);
   const next: WoSettings = { ...cur };
   if (typeof raw.company === 'string') next.company = raw.company.trim().slice(0, 140);
   if (typeof raw.salesPerson === 'string') next.salesPerson = raw.salesPerson.trim().slice(0, 140);
   if (raw.maintenanceType === 'Breakdown' || raw.maintenanceType === 'Unscheduled') next.maintenanceType = raw.maintenanceType;
+  if (raw.statusMap && typeof raw.statusMap === 'object') {
+    const opts = statusOptions(next);
+    const map: Record<string, string> = {};
+    const bad: string[] = [];
+    for (const [k, v] of Object.entries(raw.statusMap as Record<string, unknown>)) {
+      if (!(TICKET_STATUSES as readonly string[]).includes(k)) continue;
+      const val = typeof v === 'string' ? v.trim().slice(0, 140) : '';
+      if (val && opts && !opts.includes(val)) bad.push(`${k} → "${val}"`);
+      else map[k] = val;
+    }
+    if (bad.length) throw new HttpError(422, `Not an option of custom_fsm_status in ERPNext: ${bad.join(', ')}. Run Check ERPNext again if the options changed.`);
+    next.statusMap = map;
+  }
+  if (raw.submitOn === 'never' || raw.submitOn === 'resolved' || raw.submitOn === 'closed') {
+    if (raw.submitOn === 'resolved' && next.inspection && !next.inspection.fields.custom_fsm_status.allowOnSubmit) {
+      throw new HttpError(422, 'custom_fsm_status is not "Allow on Submit" in ERPNext, so a visit submitted at Resolved could never show Closed. Choose "Never" or "When Closed".');
+    }
+    next.submitOn = raw.submitOn;
+  }
   if (typeof raw.enabled === 'boolean') {
     if (raw.enabled) {
-      const missing = [!next.fieldsReadyAt && 'prepare ERPNext (add the HelpDesk fields)', !next.company && 'choose the company', !next.salesPerson && 'choose the default Sales Person'].filter(Boolean);
-      if (missing.length) throw new HttpError(400, `Before switching the sync on: ${missing.join(', ')}.`);
+      const missing = readiness(next);
+      if (!next.testPassedAt) missing.push('pass the one-work-order test');
+      if (missing.length) throw new HttpError(400, `Before switching the sync on: ${missing.join('; ')}.`);
       // Sync starts now: older work orders wait for the initial sync (preview + confirm)
       if (!next.syncFrom) next.syncFrom = new Date().toISOString();
     }
@@ -88,73 +178,160 @@ export async function saveWoSettings(db: Db, raw: Record<string, unknown>) {
   return next;
 }
 
-// ---------------------------------------------------------------- field mapping (central)
-
-export const HDP_STATUSES = TICKET_STATUSES;
-/** HelpDesk Pro status → ERPNext Maintenance Visit. The exact status lives in custom_hdp_status. */
-export function statusToErp(status: string) {
-  const done = status === 'Resolved' || status === 'Closed';
-  return { completion_status: done ? 'Fully Completed' : 'Partially Completed', submit: done };
-}
-
-type CF = { fieldname: string; label: string; fieldtype: string; options?: string; in_list_view?: 1; in_standard_filter?: 1; search_index?: 1; read_only?: 1; no_copy?: 1; collapsible?: 1 };
-/** The custom fields HelpDesk Pro adds to Maintenance Visit (Prepare ERPNext), in form order. */
-export const CUSTOM_FIELDS: CF[] = [
-  { fieldname: 'custom_hdp_section', label: 'HelpDesk Pro', fieldtype: 'Section Break' },
-  { fieldname: 'custom_hdp_work_order', label: 'HelpDesk Work Order', fieldtype: 'Data', in_list_view: 1, in_standard_filter: 1, search_index: 1, read_only: 1, no_copy: 1 },
-  { fieldname: 'custom_hdp_status', label: 'HelpDesk Status', fieldtype: 'Select', options: ['', ...TICKET_STATUSES].join('\n'), in_list_view: 1, in_standard_filter: 1 },
-  { fieldname: 'custom_hdp_priority', label: 'Priority', fieldtype: 'Select', options: '\nP1\nP2\nP3\nP4', in_standard_filter: 1 },
-  { fieldname: 'custom_hdp_subject', label: 'Subject', fieldtype: 'Data' },
-  { fieldname: 'custom_hdp_category', label: 'Category', fieldtype: 'Data', in_standard_filter: 1 },
-  { fieldname: 'custom_hdp_subcategory', label: 'Sub-category', fieldtype: 'Data' },
-  { fieldname: 'custom_hdp_project', label: 'Project', fieldtype: 'Link', options: 'Project', in_standard_filter: 1 },
-  { fieldname: 'custom_hdp_col1', label: '', fieldtype: 'Column Break' },
-  { fieldname: 'custom_hdp_engineer', label: 'Engineer', fieldtype: 'Data' },
-  { fieldname: 'custom_hdp_site', label: 'Site', fieldtype: 'Data' },
-  { fieldname: 'custom_hdp_asset', label: 'Asset', fieldtype: 'Small Text' },
-  { fieldname: 'custom_hdp_serial_no', label: 'Serial No', fieldtype: 'Data' },
-  { fieldname: 'custom_hdp_created_on', label: 'Logged On', fieldtype: 'Datetime' },
-  { fieldname: 'custom_hdp_visit_date', label: 'Scheduled Visit', fieldtype: 'Date' },
-  { fieldname: 'custom_hdp_resolved_on', label: 'Resolved On', fieldtype: 'Datetime' },
-  { fieldname: 'custom_hdp_section2', label: 'HelpDesk Details', fieldtype: 'Section Break', collapsible: 1 },
-  { fieldname: 'custom_hdp_description', label: 'Problem Description', fieldtype: 'Small Text' },
-  { fieldname: 'custom_hdp_resolution', label: 'Resolution', fieldtype: 'Small Text' },
-  { fieldname: 'custom_hdp_col2', label: '', fieldtype: 'Column Break' },
-  { fieldname: 'custom_hdp_service_charge', label: 'Service Charge', fieldtype: 'Currency' },
-  { fieldname: 'custom_hdp_remarks', label: 'Customer Remarks', fieldtype: 'Small Text' },
-  { fieldname: 'custom_hdp_source', label: 'Created In', fieldtype: 'Select', options: '\nHelpDesk Pro\nERPNext', in_standard_filter: 1 },
-  { fieldname: 'custom_hdp_synced_on', label: 'Last Synced', fieldtype: 'Datetime', read_only: 1, no_copy: 1 },
-];
-const BREAKS = new Set(['Section Break', 'Column Break']);
-
 /** For the admin page: what goes where, and which system owns it. */
 export const FIELD_MAP = [
-  { info: 'Work order number', erp: 'custom_hdp_work_order', owner: 'HelpDesk Pro', note: 'Permanent link; never changes' },
-  { info: 'Customer', erp: 'customer', owner: 'ERPNext (master)', note: 'Sent as the ERPNext Customer ID; the customer is never created or changed' },
-  { info: 'Contact person / mobile', erp: 'contact_person, contact_mobile', owner: 'HelpDesk Pro', note: 'Only a contact of the same customer synced from ERPNext' },
-  { info: 'Site (+ floor)', erp: 'custom_hdp_site, customer_address', owner: 'HelpDesk Pro', note: 'Address only when the site is the customer’s ERPNext address' },
-  { info: 'Project', erp: 'custom_hdp_project', owner: 'HelpDesk Pro', note: 'Only an ERPNext Project' },
-  { info: 'Asset / serial number', erp: 'custom_hdp_asset, custom_hdp_serial_no', owner: 'HelpDesk Pro', note: '' },
-  { info: 'Category / sub-category', erp: 'custom_hdp_category, custom_hdp_subcategory', owner: 'HelpDesk Pro', note: '' },
-  { info: 'Subject / problem', erp: 'custom_hdp_subject, custom_hdp_description, Purposes → Description', owner: 'Source system', note: '' },
-  { info: 'Priority', erp: 'custom_hdp_priority', owner: 'HelpDesk Pro', note: '' },
-  { info: 'Engineer', erp: 'custom_hdp_engineer, Purposes → Sales Person', owner: 'HelpDesk Pro', note: 'Sales Person linked to the engineer’s Employee, else the default' },
-  { info: 'Logged on / visit date', erp: 'custom_hdp_created_on, custom_hdp_visit_date, mntc_date', owner: 'HelpDesk Pro', note: '' },
-  { info: 'Status', erp: 'custom_hdp_status, completion_status, docstatus', owner: 'Two-way, mapped', note: 'Open → Draft, Partially Completed · Resolved/Closed → Submitted, Fully Completed · exact status in HelpDesk Status' },
-  { info: 'Resolution / work done', erp: 'custom_hdp_resolution, Purposes → Work Done', owner: 'HelpDesk Pro', note: '' },
-  { info: 'Service charge', erp: 'custom_hdp_service_charge', owner: 'HelpDesk Pro', note: 'After the existing approval rules' },
-  { info: 'Customer remarks', erp: 'custom_hdp_remarks, customer_feedback', owner: 'HelpDesk Pro', note: 'From the feedback form' },
-  { info: 'Resolved on', erp: 'custom_hdp_resolved_on', owner: 'HelpDesk Pro', note: '' },
+  { info: 'Work Order ID (unique)', erp: 'custom_fsm_work_order_id', owner: 'HelpDesk Pro', note: 'The cross-system key; set once, never changed' },
+  { info: 'Work Order number', erp: 'custom_fsm_work_order_no', owner: 'HelpDesk Pro', note: 'Exactly as generated (TKT-… or WO-…)' },
+  { info: 'Work Order status', erp: 'custom_fsm_status', owner: 'HelpDesk Pro', note: 'Through the status mapping below; nothing is substituted silently' },
+  { info: 'Customer', erp: 'customer', owner: 'ERPNext (master)', note: 'The customer’s ERPNext ID; customers are never created or changed' },
+  { info: 'Contact person / mobile', erp: 'contact_person, contact_mobile', owner: 'HelpDesk Pro', note: 'Contact only when it is the same customer’s ERPNext contact' },
+  { info: 'Site', erp: 'customer_address', owner: 'HelpDesk Pro', note: 'Only when the site is the customer’s ERPNext address' },
+  { info: 'Visit date', erp: 'mntc_date', owner: 'HelpDesk Pro', note: 'Latest scheduled visit, else the day the work order was logged' },
+  { info: 'Asset / serial number', erp: 'Purposes → serial_no, item_code', owner: 'HelpDesk Pro', note: 'Only a serial that exists in ERPNext and is not another customer’s' },
+  { info: 'Engineer', erp: 'Purposes → service_person', owner: 'HelpDesk Pro', note: 'Sales Person linked to the engineer’s Employee, else the default (Maintenance Visit has no Employee field)' },
+  { info: 'Problem observed', erp: 'Purposes → description', owner: 'HelpDesk Pro', note: 'From the service report, else the work order subject and description' },
+  { info: 'Work performed + pending issues', erp: 'Purposes → work_done', owner: 'HelpDesk Pro', note: 'Pending issues added under a "Pending issues:" line (no separate standard field)' },
+  { info: 'Customer remarks', erp: 'customer_feedback', owner: 'HelpDesk Pro', note: 'From the feedback form' },
+  { info: 'Project', erp: 'project (only if the field exists)', owner: 'HelpDesk Pro', note: 'Standard Maintenance Visit has no Project field: not sent unless Check ERPNext finds one' },
+  { info: 'Completion', erp: 'completion_status, docstatus', owner: 'HelpDesk Pro', note: 'Resolved/Closed → Fully Completed; submitted only as chosen in "Submit the visit"' },
 ];
+
+// ---------------------------------------------------------------- Check ERPNext (read only)
+
+type MetaField = { fieldname?: string; label?: string; fieldtype?: string; options?: string; allow_on_submit?: number; unique?: number; reqd?: number };
+
+/**
+ * Read the Maintenance Visit definition from ERPNext and check the three fields.
+ * Nothing in ERPNext is created or changed. The result is stored and shown on the setup page.
+ */
+export async function inspectErpnext(deps: WoDeps) {
+  const client = new ErpnextClient(deps.erp, deps.fetchFn, deps.sleep);
+  if (!client.isConfigured()) throw new HttpError(400, 'ERPNext is not configured. Add ERPNEXT_URL, ERPNEXT_API_KEY and ERPNEXT_API_SECRET to .env.');
+
+  let mvFields: MetaField[] | null = null;
+  let purposeFields: MetaField[] | null = null;
+  let source: Inspection['source'] = 'doctype';
+  let metaError = '';
+  try {
+    const r = await client.getMethod('frappe.desk.form.load.getdoctype', { doctype: MV });
+    const docs = (r.docs as { name?: string; fields?: MetaField[] }[] | undefined) ?? [];
+    mvFields = docs.find((d) => d.name === MV)?.fields ?? null;
+    purposeFields = docs.find((d) => d.name === PURPOSE)?.fields ?? null;
+    if (!mvFields) metaError = 'ERPNext sent no field list for Maintenance Visit.';
+  } catch (err) {
+    metaError = (err as Error).message;
+  }
+  if (!mvFields) {
+    // Fallback: the Custom Field records (needs read access to Custom Field)
+    source = 'custom-field-list';
+    try {
+      mvFields = [];
+      for await (const f of client.list('Custom Field', ['fieldname', 'label', 'fieldtype', 'options', 'allow_on_submit', 'unique', 'reqd'], [['dt', '=', MV], ['fieldname', 'in', [...FSM_FIELDS]]])) mvFields.push(f as MetaField);
+    } catch (err) {
+      throw new HttpError(502, `Could not read the Maintenance Visit fields from ERPNext (${metaError}; ${(err as Error).message}). The API user needs read access to Maintenance Visit.`);
+    }
+  }
+  const byName = new Map(mvFields.filter((f) => f.fieldname).map((f) => [f.fieldname!, f]));
+  const field = (fn: FsmField): ErpField => {
+    const f = byName.get(fn);
+    return {
+      fieldname: fn,
+      exists: !!f,
+      label: f?.label ?? '',
+      fieldtype: f?.fieldtype ?? '',
+      options: f?.fieldtype === 'Select' ? String(f.options ?? '').split('\n').map((o) => o.trim()) : [],
+      allowOnSubmit: Number(f?.allow_on_submit ?? 0) === 1,
+      unique: Number(f?.unique ?? 0) === 1,
+      reqd: Number(f?.reqd ?? 0) === 1,
+    };
+  };
+  const fields = { custom_fsm_work_order_id: field('custom_fsm_work_order_id'), custom_fsm_work_order_no: field('custom_fsm_work_order_no'), custom_fsm_status: field('custom_fsm_status') };
+  const problems: string[] = [];
+  const notes: string[] = [];
+  for (const f of Object.values(fields)) if (!f.exists) problems.push(`${f.fieldname} is missing on Maintenance Visit`);
+  if (fields.custom_fsm_work_order_id.exists && !ID_TYPES.has(fields.custom_fsm_work_order_id.fieldtype)) problems.push(`custom_fsm_work_order_id is a ${fields.custom_fsm_work_order_id.fieldtype} field (expected Data or Int)`);
+  if (fields.custom_fsm_work_order_no.exists && !NO_TYPES.has(fields.custom_fsm_work_order_no.fieldtype)) problems.push(`custom_fsm_work_order_no is a ${fields.custom_fsm_work_order_no.fieldtype} field (expected Data)`);
+  const stf = fields.custom_fsm_status;
+  if (stf.exists && !STATUS_TYPES.has(stf.fieldtype)) problems.push(`custom_fsm_status is a ${stf.fieldtype} field (expected Select or Data)`);
+  if (stf.exists && stf.fieldtype === 'Select' && !stf.options.some((o) => o)) problems.push('custom_fsm_status is a Select field without options');
+  if (stf.exists && !stf.allowOnSubmit) notes.push('custom_fsm_status is not "Allow on Submit": once a visit is submitted its status cannot change, so visits are submitted only when Closed (or never).');
+  if (fields.custom_fsm_work_order_id.exists && !fields.custom_fsm_work_order_id.unique) notes.push('custom_fsm_work_order_id is not marked Unique in ERPNext; HelpDesk Pro still checks before every create.');
+  const has = (fn: string) => (source === 'doctype' ? byName.has(fn) : true);
+  const pHas = (fn: string) => (purposeFields ? purposeFields.some((f) => f.fieldname === fn) : true);
+  const standard = { project: source === 'doctype' ? byName.has('project') : false, customerAddress: has('customer_address'), contactPerson: has('contact_person'), contactMobile: has('contact_mobile'), customerFeedback: has('customer_feedback'), mntcTime: has('mntc_time') };
+  const purpose = { serialNo: pHas('serial_no'), itemCode: pHas('item_code'), servicePerson: pHas('service_person'), description: pHas('description'), workDone: pHas('work_done') };
+  if (!standard.project) notes.push('Maintenance Visit has no Project field: the project is not sent.');
+  if (source === 'custom-field-list') notes.push('Read from the Custom Field list (the full DocType definition was not readable); standard fields are assumed from ERPNext v15.');
+  if (purposeFields && (!purpose.servicePerson || !purpose.workDone)) problems.push('the Purposes table has no service_person / work_done field');
+
+  const inspection: Inspection = { checkedAt: new Date().toISOString(), fields, standard, purpose, problems, notes, ok: problems.length === 0, source };
+  const s = await getWoSettings(deps.db);
+  const next: WoSettings = { ...s, inspection };
+  // A status option that disappeared is no longer a valid choice
+  if (!stf.allowOnSubmit && next.submitOn === 'resolved') next.submitOn = 'closed';
+  await writeJson(deps.db, 'erp_wo_sync', next);
+
+  // Connection facts for the page: API user and read access per DocType
+  let apiUser = '';
+  try {
+    apiUser = str(await client.method('frappe.auth.get_logged_user', {}));
+  } catch {
+    /* shown as unknown */
+  }
+  const NEED: [string, string][] = [
+    ['Maintenance Visit', 'create and update the visits'],
+    ['Customer', 'check the customer'],
+    ['Contact', 'contact person'],
+    ['Address', 'site address'],
+    ['Serial No', 'serial number on the Purposes row'],
+    ['Company', 'company on the visit'],
+    ['Sales Person', 'engineer on the Purposes row'],
+  ];
+  const checks: { doctype: string; need: string; ok: boolean; message: string }[] = [];
+  for (const [doctype, need] of NEED) {
+    try {
+      for await (const _ of client.list(doctype, ['name'], [])) break;
+      checks.push({ doctype, need, ok: true, message: 'readable' });
+    } catch (err) {
+      checks.push({ doctype, need, ok: false, message: (err as Error).message.slice(0, 200) });
+    }
+  }
+  const companies: string[] = [];
+  const salesPersons: { name: string; employee: string }[] = [];
+  try {
+    for await (const c of client.list('Company', ['name'], [])) companies.push(str(c.name));
+  } catch {
+    /* listed as empty */
+  }
+  try {
+    for await (const sp of client.list('Sales Person', ['name', 'employee', 'is_group'], [['is_group', '=', 0]])) salesPersons.push({ name: str(sp.name), employee: str(sp.employee) });
+  } catch {
+    /* listed as empty */
+  }
+  await log(deps.db, { direction: 'hdp_to_erp', operation: 'inspect', status: inspection.ok ? 'success' : 'failed', message: inspection.ok ? 'Maintenance Visit fields checked: all three custom fields found.' : `Maintenance Visit fields checked: ${problems.join('; ')}` });
+  return {
+    connection: { url: deps.erp.url, apiUser: apiUser || 'unknown', checkedAt: inspection.checkedAt },
+    checks,
+    inspection,
+    statusMap: effectiveStatusMap(next),
+    unmapped: unmapped(next),
+    companies,
+    salesPersons,
+  };
+}
 
 // ---------------------------------------------------------------- payload
 
 type Row = Record<string, unknown>;
 type Payload = {
   std: Row; // standard fields: sent while the visit is Draft
-  custom: Row; // our custom fields: sent always (Allow on Submit)
-  purpose: { description: string; work_done: string; employee: string };
+  custom: Row; // the three custom_fsm_* fields
+  purpose: Row & { employee: string };
   submit: boolean;
+  /** Things not sent, and why (shown in the log; never silent). */
+  notes: string[];
+  /** A blocking problem with this work order's data (e.g. unmapped status). */
+  invalid: string;
 };
 const str = (v: unknown) => (v === null || v === undefined ? '' : String(v));
 const clip = (v: unknown, n: number) => str(v).replace(/\s+\n/g, '\n').trim().slice(0, n);
@@ -167,92 +344,94 @@ function eligibleSql(s: WoSettings): SQL {
 /** Everything the visit needs, for the eligible work orders (or one), in one query. */
 async function payloadRows(db: Db, s: WoSettings, tz: string, ticketId?: number): Promise<Row[]> {
   const one = ticketId ? sql`and t.id = ${ticketId}` : sql``;
+  const scope = ticketId ? sql`true` : eligibleSql(s);
   const r = await db.execute(sql`
-    select t.id, t.ticket_no, t.status, t.priority, t.subject, t.description, t.created_at, t.resolved_at,
-      t.resolution_notes, t.feedback_comment, t.serial_no, t.customer_id,
+    select t.id, t.ticket_no, t.status, t.subject, t.description, t.created_at, t.resolution_notes, t.feedback_comment, t.customer_id, t.fsm_wo_id,
       t.erp_mv_name, t.erp_sync_status, t.erp_payload_hash, t.erp_attempt_hash, t.erp_attempts, t.erp_next_retry_at, t.erp_pushed, t.erp_docstatus,
-      coalesce(t.service_charge, (select sum(sc.actual_charge) from service_calls sc where sc.ticket_id = t.id and sc.status = 'Completed')) as charge,
       c.erpnext_id as customer_erp,
       case when ct.customer_id = t.customer_id then ct.erpnext_id end as contact_erp,
+      ct.customer_id as contact_customer,
       coalesce(nullif(t.caller_mobile, ''), ct.mobile, '') as mobile,
-      s.site_name, case when s.customer_id = t.customer_id then s.erpnext_address_id end as address_erp, fl.name as floor,
-      cat.category_name as category, sub.category_name as subcategory, p.name as project,
-      (select string_agg(coalesce(nullif(a.asset_code, ''), a.category) || coalesce(' · ' || nullif(a.brand, ''), '') || coalesce(' ' || nullif(a.model_no, ''), ''), ', ' order by a.id)
-         from ticket_assets ta join assets a on a.id = ta.asset_id where ta.ticket_id = t.id) as assets,
-      (select string_agg(a.serial_no, ', ' order by a.id) from ticket_assets ta join assets a on a.id = ta.asset_id where ta.ticket_id = t.id and a.serial_no <> '') as asset_serials,
+      case when s.customer_id = t.customer_id then s.erpnext_address_id end as address_erp,
+      p.name as project,
+      sr.problem_observed, sr.work_performed, sr.pending_issues,
+      ser.serial_no as serial, ser.exists_in_erpnext as serial_in_erp, ser.item_code as serial_item, ser.erp_customer as serial_customer,
+      coalesce(nullif(t.serial_no, ''), (select a.serial_no from ticket_assets ta join assets a on a.id = ta.asset_id where ta.ticket_id = t.id and a.serial_no <> '' order by a.id limit 1), '') as wanted_serial,
       (select to_char(max(sc.scheduled_date), 'YYYY-MM-DD') from service_calls sc where sc.ticket_id = t.id and sc.status <> 'Cancelled') as visit_date,
-      (select string_agg(distinct e.engineer_name, ', ') from service_calls sc join call_engineers ce on ce.call_id = sc.id join engineers e on e.id = ce.engineer_id
-         where sc.ticket_id = t.id and sc.status <> 'Cancelled') as engineers,
       (select e.erpnext_employee_id from service_calls sc join call_engineers ce on ce.call_id = sc.id join engineers e on e.id = ce.engineer_id
          where sc.ticket_id = t.id and sc.status <> 'Cancelled' and ce.is_lead order by sc.scheduled_date desc nulls last, sc.id desc limit 1) as lead_employee,
-      (select string_agg(sc.work_done, E'\n' order by sc.id) from service_calls sc where sc.ticket_id = t.id and sc.status = 'Completed' and sc.work_done <> '') as work_done,
+      (select string_agg(sc.work_done, E'\\n' order by sc.id) from service_calls sc where sc.ticket_id = t.id and sc.status = 'Completed' and sc.work_done <> '') as call_work_done,
       to_char(t.created_at at time zone ${tz}, 'YYYY-MM-DD') as created_day
     from tickets t
       join customers c on c.id = t.customer_id
       left join contacts ct on ct.id = t.contact_id
       left join sites s on s.id = t.site_id
-      left join site_floors fl on fl.id = t.floor_id
-      left join ticket_categories cat on cat.id = t.category_id
-      left join ticket_categories sub on sub.id = t.subcategory_id
       left join erp_projects p on p.name = t.project_id
-    where ${eligibleSql(s)} ${one}
+      left join lateral (select r.problem_observed, r.work_performed, r.pending_issues from service_reports r
+         where r.ticket_id = t.id and r.status <> 'Draft' order by r.id desc limit 1) sr on true
+      left join lateral (select x.serial_no, x.exists_in_erpnext, x.item_code, x.erp_customer from erp_serials x
+         where x.serial_no = coalesce(nullif(t.serial_no, ''), (select a.serial_no from ticket_assets ta join assets a on a.id = ta.asset_id where ta.ticket_id = t.id and a.serial_no <> '' order by a.id limit 1))
+         limit 1) ser on true
+    where ${scope} ${one}
     order by t.id`);
   return r.rows as Row[];
 }
 
-function payloadOf(r: Row, s: WoSettings, tz: string): Payload {
-  const { completion_status, submit } = statusToErp(str(r.status));
-  const resolution = clip(r.resolution_notes, 2000) || clip(r.work_done, 2000);
-  const dt = (v: unknown) => (v ? erpnextDateTime(new Date(v as string), tz) : '');
-  const custom: Row = {
-    custom_hdp_work_order: str(r.ticket_no),
-    custom_hdp_status: str(r.status),
-    custom_hdp_priority: str(r.priority),
-    custom_hdp_subject: clip(r.subject, 140),
-    custom_hdp_category: str(r.category),
-    custom_hdp_subcategory: str(r.subcategory),
-    custom_hdp_project: str(r.project),
-    custom_hdp_engineer: clip(r.engineers, 140),
-    custom_hdp_site: clip([r.site_name, r.floor].filter(Boolean).join(' · '), 140),
-    custom_hdp_asset: clip(r.assets, 1000),
-    custom_hdp_serial_no: clip(str(r.serial_no) || str(r.asset_serials), 140),
-    custom_hdp_created_on: dt(r.created_at),
-    custom_hdp_visit_date: str(r.visit_date),
-    custom_hdp_resolved_on: dt(r.resolved_at),
-    custom_hdp_description: clip(r.description, 2000),
-    custom_hdp_resolution: resolution,
-    custom_hdp_service_charge: r.charge === null || r.charge === undefined ? 0 : Number(r.charge),
-    custom_hdp_remarks: clip(r.feedback_comment, 1000),
-    custom_hdp_source: 'HelpDesk Pro',
-  };
+function payloadOf(r: Row, s: WoSettings): Payload {
+  const insp = s.inspection;
+  const notes: string[] = [];
+  const status = str(r.status);
+  const mapped = effectiveStatusMap(s)[status] ?? '';
+  const idValue = insp?.fields.custom_fsm_work_order_id.fieldtype === 'Int' ? Number(r.id) : String(r.id);
+  const custom: Row = { custom_fsm_work_order_id: idValue, custom_fsm_work_order_no: str(r.ticket_no), custom_fsm_status: mapped };
+
   const std: Row = {
     customer: str(r.customer_erp),
     company: s.company,
     maintenance_type: s.maintenanceType,
     mntc_date: str(r.visit_date) || str(r.created_day),
-    completion_status,
-    contact_person: str(r.contact_erp),
-    contact_mobile: clip(r.mobile, 40),
-    customer_address: str(r.address_erp),
-    customer_feedback: clip(r.feedback_comment, 1000),
+    completion_status: completionStatus(status),
   };
-  const purpose = {
-    description: clip(`${str(r.subject)}${r.description ? `\n${str(r.description)}` : ''}`, 2000),
-    work_done: resolution || `Work order ${str(r.ticket_no)}: ${str(r.status)}`,
-    employee: str(r.lead_employee),
-  };
-  return { std, custom, purpose, submit };
+  if (insp?.standard.contactPerson !== false) {
+    std.contact_person = str(r.contact_erp);
+    if (r.contact_customer && !r.contact_erp) notes.push('contact is not an ERPNext contact (mobile sent as text)');
+    if (r.contact_customer && Number(r.contact_customer) !== Number(r.customer_id)) notes.push('contact belongs to another customer (not sent)');
+  }
+  if (insp?.standard.contactMobile !== false) std.contact_mobile = clip(r.mobile, 40);
+  if (insp?.standard.customerAddress !== false) std.customer_address = str(r.address_erp);
+  if (insp?.standard.customerFeedback !== false) std.customer_feedback = clip(r.feedback_comment, 1000);
+  if (insp?.standard.project && r.project) std.project = str(r.project);
+
+  // Purposes row: problem observed → description; work performed (+ pending issues) → work done
+  const problem = clip(r.problem_observed, 2000) || clip(`${str(r.subject)}${r.description ? `\n${str(r.description)}` : ''}`, 2000);
+  const performed = clip(r.work_performed, 2000) || clip(r.resolution_notes, 2000) || clip(r.call_work_done, 2000);
+  const pending = clip(r.pending_issues, 1000);
+  const workDone = [performed || `Work order ${str(r.ticket_no)}: ${status}`, pending ? `Pending issues: ${pending}` : ''].filter(Boolean).join('\n\n');
+  const purpose: Payload['purpose'] = { description: problem, work_done: workDone, employee: str(r.lead_employee) };
+  const wanted = str(r.wanted_serial);
+  if (wanted && insp?.purpose.serialNo !== false) {
+    if (!r.serial || !r.serial_in_erp) notes.push(`serial ${wanted} is not in ERPNext (not linked)`);
+    else if (r.serial_customer && str(r.serial_customer) !== str(r.customer_erp)) notes.push(`serial ${wanted} belongs to ${str(r.serial_customer)} in ERPNext (not linked)`);
+    else {
+      purpose.serial_no = str(r.serial);
+      if (r.serial_item && insp?.purpose.itemCode !== false) purpose.item_code = str(r.serial_item);
+    }
+  }
+  if (insp && !insp.standard.project && r.project) notes.push('project not sent (no Project field on Maintenance Visit)');
+  const invalid = !mapped ? `HelpDesk status "${status}" has no ERPNext status chosen (Settings → ERPNext Work Order Sync → Status mapping).` : '';
+  return { std, custom, purpose, submit: shouldSubmit(s, status), notes, invalid };
 }
-const hashOf = (p: Payload) => createHash('sha256').update(JSON.stringify(p)).digest('hex');
+const hashOf = (p: Payload) => createHash('sha256').update(JSON.stringify({ std: p.std, custom: p.custom, purpose: p.purpose, submit: p.submit })).digest('hex');
 
 // ---------------------------------------------------------------- worker
 
 export type WoDeps = { db: Db; erp: ErpnextSettings; tz: string; fetchFn?: FetchFn; sleep?: (ms: number) => Promise<void> };
 type Result = { processed: number; created: number; linked: number; updated: number; failed: number; skipped: number; conflicts: number; stoppedBy?: string };
+type Opts = { ticketId?: number; force?: boolean; test?: boolean };
 
 let busy: Promise<Result> | null = null;
 /** Run one sync pass (never two at once). */
-export function runWoSync(deps: WoDeps, opts: { ticketId?: number; force?: boolean } = {}): Promise<Result> {
+export function runWoSync(deps: WoDeps, opts: Opts = {}): Promise<Result> {
   if (busy) return busy.then(() => runWoSync(deps, opts));
   busy = pass(deps, opts).finally(() => {
     busy = null;
@@ -269,20 +448,22 @@ function due(r: Row, hash: string, now: number, force: boolean): boolean {
     return hash !== r.erp_attempt_hash; // a data error: send again only when the data changed
   }
   if (st === 'skipped' || st === 'conflict') return hash !== r.erp_attempt_hash; // blocked until the data changes (or Retry)
-  return hash !== r.erp_payload_hash; // synced / conflict: only when something changed
+  return hash !== r.erp_payload_hash; // synced: only when something changed
 }
 
-async function pass(deps: WoDeps, opts: { ticketId?: number; force?: boolean }): Promise<Result> {
+async function pass(deps: WoDeps, opts: Opts): Promise<Result> {
   const { db } = deps;
   const s = await getWoSettings(db);
   const res: Result = { processed: 0, created: 0, linked: 0, updated: 0, failed: 0, skipped: 0, conflicts: 0 };
-  if (!s.enabled) return { ...res, stoppedBy: 'The sync is switched off' };
+  if (!s.enabled && !opts.test) return { ...res, stoppedBy: 'The sync is switched off' };
+  const notReady = readiness(s);
+  if (notReady.length) return { ...res, stoppedBy: `Not ready: ${notReady.join('; ')}` };
   const client = new ErpnextClient(deps.erp, deps.fetchFn, deps.sleep);
   if (!client.isConfigured()) return { ...res, stoppedBy: 'ERPNext is not configured' };
   const rows = await payloadRows(db, s, deps.tz, opts.ticketId);
   const now = Date.now();
   const work = rows
-    .map((r) => ({ r, p: payloadOf(r, s, deps.tz) }))
+    .map((r) => ({ r, p: payloadOf(r, s) }))
     .map((x) => ({ ...x, hash: hashOf(x.p) }))
     .filter((x) => due(x.r, x.hash, now, !!opts.force))
     .slice(0, BATCH);
@@ -329,6 +510,7 @@ async function log(db: Db, row: typeof erpWoSyncLog.$inferInsert) {
 }
 
 const norm = (v: unknown) => (v === null || v === undefined ? '' : typeof v === 'number' ? String(Number(v)) : String(v).replace(/\r\n/g, '\n').trim());
+const VISIT_FIELDS = ['name', 'docstatus', 'customer', ...FSM_FIELDS];
 
 async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, people: SalesPeople, r: Row, p: Payload, hash: string): Promise<'created' | 'linked' | 'updated' | 'failed' | 'skipped' | 'conflicts'> {
   const { db } = deps;
@@ -338,6 +520,8 @@ async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, peopl
   const wo = str(r.ticket_no);
   let mvName = (r.erp_mv_name as string | null) ?? '';
   const attempt = Number(r.erp_attempts ?? 0) + 1;
+  const insp = s.inspection!;
+  const statusOnSubmit = insp.fields.custom_fsm_status.allowOnSubmit;
 
   const fail = async (err: unknown, operation: string) => {
     const retryable = err instanceof ErpnextWriteError ? err.retryable : !(err instanceof ErpnextError) || /reach|timeout|HTTP 5\d\d|429/i.test(String((err as Error).message));
@@ -350,50 +534,64 @@ async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, peopl
     await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation, status: 'failed', sourceDoc: wo, destDoc: mvName, message: retryable ? `${message} — will retry in ${wait} min` : message, attempt, nextRetryAt: next });
     return 'failed' as const;
   };
-  const skip = async (message: string) => {
-    await db.execute(sql`update tickets set erp_sync_status = 'skipped', erp_sync_error = ${message}, erp_attempt_hash = ${hash}, erp_next_retry_at = null where id = ${ticketId}`);
-    await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'skip', status: 'skipped', sourceDoc: wo, destDoc: mvName, message });
-    return 'skipped' as const;
+  const block = async (status: 'skipped' | 'conflict', operation: string, message: string, dest = mvName) => {
+    await db.execute(sql`update tickets set erp_sync_status = ${status}, erp_sync_error = ${message}, erp_attempt_hash = ${hash}, erp_next_retry_at = null where id = ${ticketId}`);
+    await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation, status, sourceDoc: wo, destDoc: dest, message });
+    return status === 'skipped' ? ('skipped' as const) : ('conflicts' as const);
   };
 
   // Validation before anything is written
-  if (!p.std.customer) return skip('The customer has no ERPNext Customer ID. Sync customers from ERPNext (customers are never created from HelpDesk Pro).');
-  if (!s.company) return fail(new ErpnextWriteError('Set the ERPNext company in Settings → ERPNext Work Order Sync.', false), mvName ? 'update' : 'create');
+  if (!p.std.customer) return block('skipped', 'skip', 'The customer has no ERPNext Customer ID. Sync customers from ERPNext (customers are never created from HelpDesk Pro).');
+  if (p.invalid) return fail(new ErpnextWriteError(p.invalid, false), mvName ? 'update' : 'create');
   const salesPerson = (await people.forEmployee(p.purpose.employee)) || s.salesPerson;
   if (!salesPerson) return fail(new ErpnextWriteError('Set the default Sales Person in Settings → ERPNext Work Order Sync (Maintenance Visit needs one).', false), mvName ? 'update' : 'create');
-  const purposeRow = { service_person: salesPerson, work_done: p.purpose.work_done, description: p.purpose.description };
-  const stamp = erpnextDateTime(new Date(), deps.tz);
+  const { employee: _e, ...purposeBase } = p.purpose;
+  const purposeRow: Row = { ...purposeBase, service_person: salesPerson };
+  const notes = p.notes.length ? ` Not sent: ${p.notes.join('; ')}.` : '';
 
   try {
     let operation: 'created' | 'linked' | 'updated' = 'updated';
     let doc: Row | null = null;
     if (!mvName) {
-      // Duplicate guard: a visit that already carries this work order number is linked, not made again
-      const found: Row[] = [];
-      for await (const d of client.list(MV, ['name', 'docstatus', 'modified'], [['custom_hdp_work_order', '=', wo]])) found.push(d);
-      if (found.length > 1) {
-        const names = found.map((d) => str(d.name)).join(', ');
-        await db.execute(sql`update tickets set erp_sync_status = 'conflict', erp_sync_error = ${`Several ERPNext visits carry ${wo}: ${names}. Keep one (cancel or delete the others in ERPNext), then retry.`}, erp_attempt_hash = ${hash} where id = ${ticketId}`);
-        await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'conflict', status: 'conflict', sourceDoc: wo, destDoc: names, message: `Several ERPNext visits carry ${wo}: ${names}. Nothing was changed.` });
-        return 'conflicts';
+      // Duplicate guard 1: a visit that already carries this work order's ID
+      const byId: Row[] = [];
+      for await (const d of client.list(MV, VISIT_FIELDS, [['custom_fsm_work_order_id', '=', p.custom.custom_fsm_work_order_id]])) byId.push(d);
+      if (byId.length > 1) {
+        const names = byId.map((d) => str(d.name)).join(', ');
+        return block('conflict', 'conflict', `Several ERPNext visits carry work order ID ${str(r.id)} (${wo}): ${names}. Nothing was changed. Keep one (cancel or delete the others in ERPNext), then retry.`, names);
       }
-      if (found.length === 1) {
-        mvName = str(found[0]!.name);
+      if (byId.length === 1) {
+        const v = byId[0]!;
+        const vNo = str(v.custom_fsm_work_order_no);
+        if (vNo && vNo !== wo) return block('conflict', 'conflict', `Visit ${str(v.name)} carries ID ${str(r.id)} but number ${vNo} (this work order is ${wo}). Not linked — check it in ERPNext.`, str(v.name));
+        if (str(v.customer) && str(v.customer) !== str(p.std.customer)) return block('conflict', 'conflict', `Visit ${str(v.name)} carries this work order's ID but is for customer ${str(v.customer)} (the work order is for ${str(p.std.customer)}). Not linked.`, str(v.name));
+        mvName = str(v.name);
         await db.execute(sql`update tickets set erp_mv_name = ${mvName} where id = ${ticketId}`);
-        await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'link', status: 'success', sourceDoc: wo, destDoc: mvName, message: `Linked to the existing ERPNext visit ${mvName} (no duplicate made).` });
+        await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'link', status: 'success', sourceDoc: wo, destDoc: mvName, message: `Linked to the existing ERPNext visit ${mvName} (found by custom_fsm_work_order_id; no duplicate made).` });
         operation = 'linked';
       } else {
-        const created = await client.insert(MV, { ...p.std, ...p.custom, custom_hdp_synced_on: stamp, purposes: [purposeRow] });
+        // Duplicate guard 2: same visible number with another / no ID, or this work order's Zoho FSM ID
+        const byNo: Row[] = [];
+        for await (const d of client.list(MV, VISIT_FIELDS, [['custom_fsm_work_order_no', '=', wo]])) byNo.push(d);
+        if (byNo.length) return block('conflict', 'conflict', `ERPNext visit ${byNo.map((d) => str(d.name)).join(', ')} already shows number ${wo} with ID "${str(byNo[0]!.custom_fsm_work_order_id)}". Not created — check whether it is the same job.`, byNo.map((d) => str(d.name)).join(', '));
+        const fsmId = str(r.fsm_wo_id).trim();
+        if (fsmId) {
+          const byFsm: Row[] = [];
+          for await (const d of client.list(MV, VISIT_FIELDS, [['custom_fsm_work_order_id', '=', fsmId]])) byFsm.push(d);
+          if (byFsm.length) return block('conflict', 'conflict', `ERPNext visit ${byFsm.map((d) => str(d.name)).join(', ')} carries this work order's Zoho FSM ID ${fsmId}. Not created — it may be the same job.`, byFsm.map((d) => str(d.name)).join(', '));
+        }
+        const created = await client.insert(MV, { ...p.std, ...p.custom, purposes: [purposeRow] });
         mvName = str(created.name);
         if (!mvName) throw new ErpnextWriteError('ERPNext did not return the new visit number.', true);
         // Save the link at once: a crash after this still never makes a second visit
         await db.execute(sql`update tickets set erp_mv_name = ${mvName}, erp_docstatus = 0 where id = ${ticketId}`);
-        await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'create', status: 'success', sourceDoc: wo, destDoc: mvName, message: `Created ERPNext Maintenance Visit ${mvName}.`, sent: { ...p.std, ...p.custom } });
+        await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'create', status: 'success', sourceDoc: wo, destDoc: mvName, message: `Created ERPNext Maintenance Visit ${mvName}.${notes}`, sent: { ...p.std, ...p.custom, purposes: [purposeRow] } });
         doc = { ...p.std, ...p.custom, docstatus: 0, purposes: [purposeRow], name: mvName };
         operation = 'created';
       }
     }
 
+    let skipNote = '';
     if (!doc || operation !== 'created') {
       try {
         doc = await client.getDoc(MV, mvName);
@@ -405,25 +603,29 @@ async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, peopl
       }
       const docstatus = Number(doc.docstatus ?? 0);
       if (docstatus === 2) return fail(new ErpnextWriteError(`The ERPNext visit ${mvName} was cancelled in ERPNext, so it can't be updated. Amend it in ERPNext or use "Re-create".`, false), 'update');
+      // Never re-point a visit to another work order
+      if (str(doc.custom_fsm_work_order_id) && norm(doc.custom_fsm_work_order_id) !== norm(p.custom.custom_fsm_work_order_id)) {
+        return block('conflict', 'conflict', `Visit ${mvName} now carries work order ID ${str(doc.custom_fsm_work_order_id)} in ERPNext, not ${str(r.id)}. Not updated — check it in ERPNext.`);
+      }
 
+      // Draft: every field we own. Submitted: only fields ERPNext allows after submit.
+      const send: Row = docstatus === 0 ? { ...p.std, ...p.custom } : statusOnSubmit ? { custom_fsm_status: p.custom.custom_fsm_status } : {};
       // Conflict check: fields we own that someone changed in ERPNext since our last write
       const pushed = (r.erp_pushed as Row | null) ?? null;
-      const send: Row = docstatus === 0 ? { ...p.std, ...p.custom } : { ...p.custom };
       const previous: Row = {};
       if (pushed) {
         for (const [k, v] of Object.entries(send)) {
-          // ERPNext fills some standard fields itself (contact, address…): only our fields and the status are compared
-          if (!(k in pushed) || !(k.startsWith('custom_hdp_') || k === 'completion_status' || k === 'mntc_date')) continue;
+          if (!(k in pushed) || !(k.startsWith('custom_fsm_') || k === 'completion_status' || k === 'mntc_date')) continue;
           const erpNow = norm(doc[k]);
           if (erpNow !== norm(pushed[k]) && erpNow !== norm(v)) previous[k] = doc[k] ?? '';
         }
       }
-      const fields: Row = { ...send, custom_hdp_synced_on: stamp };
       if (docstatus === 0) {
         const rows = Array.isArray(doc.purposes) ? (doc.purposes as Row[]) : [];
-        fields.purposes = rows.length ? [{ ...rows[0], ...purposeRow }, ...rows.slice(1)] : [purposeRow];
+        send.purposes = rows.length ? [{ ...rows[0], ...purposeRow }, ...rows.slice(1)] : [purposeRow];
       }
-      await client.update(MV, mvName, fields);
+      if (Object.keys(send).length) await client.update(MV, mvName, send);
+      else skipNote = ` The visit is submitted and ERPNext does not allow changes to it (custom_fsm_status is not "Allow on Submit"); "${str(p.custom.custom_fsm_status)}" was not written.`;
       if (Object.keys(previous).length) {
         await log(db, {
           ticketId, customerId, direction: 'hdp_to_erp', operation: 'conflict', status: 'conflict', sourceDoc: wo, destDoc: mvName,
@@ -431,10 +633,10 @@ async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, peopl
           sent: Object.fromEntries(Object.keys(previous).map((k) => [k, send[k]])), previous,
         });
       }
-      doc = { ...doc, ...fields };
+      doc = { ...doc, ...send };
     }
 
-    // Resolved / Closed: submit the Draft visit
+    // Submit when chosen (Resolved / Closed)
     let docstatus = Number(doc.docstatus ?? 0);
     let submitNote = '';
     if (p.submit && docstatus === 0) {
@@ -447,24 +649,82 @@ async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, peopl
       }
     }
 
-    const pushedNow = { ...(docstatus === 0 || operation === 'created' ? p.std : (r.erp_pushed as Row | null) ?? {}), ...p.custom };
+    const prior = (r.erp_pushed as Row | null) ?? {};
+    const pushedNow = docstatus === 0 || operation === 'created' ? { ...p.std, ...p.custom } : statusOnSubmit ? { ...prior, custom_fsm_status: p.custom.custom_fsm_status } : prior;
     if (submitNote) {
       await db.execute(sql`update tickets set erp_sync_status = 'failed', erp_sync_error = ${submitNote}, erp_attempts = ${attempt}, erp_next_retry_at = null,
         erp_attempt_hash = ${hash}, erp_pushed = ${JSON.stringify(pushedNow)}::jsonb, erp_docstatus = ${docstatus} where id = ${ticketId}`);
       await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'submit', status: 'failed', sourceDoc: wo, destDoc: mvName, message: submitNote, attempt });
       return 'failed';
     }
-    await db.execute(sql`update tickets set erp_sync_status = 'synced', erp_synced_at = now(), erp_sync_error = '', erp_attempts = 0, erp_next_retry_at = null,
+    await db.execute(sql`update tickets set erp_sync_status = 'synced', erp_synced_at = now(), erp_sync_error = ${skipNote.trim()}, erp_attempts = 0, erp_next_retry_at = null,
       erp_payload_hash = ${hash}, erp_attempt_hash = null, erp_pushed = ${JSON.stringify(pushedNow)}::jsonb, erp_docstatus = ${docstatus} where id = ${ticketId}`);
-    if (operation === 'updated') {
-      await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'update', status: 'success', sourceDoc: wo, destDoc: mvName, message: `Updated ${mvName}${docstatus === 1 && p.submit ? ' (submitted)' : ''}.`, sent: p.custom });
-    } else if (p.submit && docstatus === 1) {
+    if (operation === 'updated' || operation === 'linked') {
+      await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: skipNote ? 'skip' : 'update', status: skipNote ? 'skipped' : 'success', sourceDoc: wo, destDoc: mvName, message: skipNote ? skipNote.trim() : `Updated ${mvName}${docstatus === 1 && p.submit ? ' (submitted)' : ''}.${notes}`, sent: p.custom });
+    }
+    if (p.submit && docstatus === 1 && Number(r.erp_docstatus ?? 0) !== 1) {
       await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation: 'submit', status: 'success', sourceDoc: wo, destDoc: mvName, message: `Submitted ${mvName}.` });
     }
     return operation;
   } catch (err) {
     return fail(err, mvName ? 'update' : 'create');
   }
+}
+
+// ---------------------------------------------------------------- one real test work order
+
+type Step = { step: string; ok: boolean; detail: string };
+
+/**
+ * The controlled test: sync ONE work order (chosen by its number), run it again, then read the
+ * visit back from ERPNext and check the three fields, the customer and that exactly one visit
+ * carries the ID. The sync can be switched on only after this passed.
+ */
+export async function testOne(deps: WoDeps, rawNo: unknown, userId: number) {
+  const { db } = deps;
+  const s = await getWoSettings(db);
+  const missing = readiness(s);
+  if (missing.length) throw new HttpError(400, `Before the test: ${missing.join('; ')}.`);
+  const no = String(rawNo ?? '').trim();
+  if (!no) throw new HttpError(422, 'Enter the number of the test work order.', { workOrder: 'Enter the number of the test work order.' });
+  const t = (await db.execute(sql`select t.id, t.ticket_no, t.status, t.erp_source, c.erpnext_id from tickets t join customers c on c.id = t.customer_id where t.ticket_no = ${no}`)).rows[0] as Row | undefined;
+  if (!t) throw new HttpError(404, `No work order ${no}.`);
+  if (t.erp_source !== 'helpdesk') throw new HttpError(422, `${no} came from ERPNext; pick a work order created in HelpDesk Pro.`);
+  const ticketId = Number(t.id);
+  await db.execute(sql`update tickets set erp_include = true where id = ${ticketId}`);
+
+  const steps: Step[] = [];
+  const first = await runWoSync(deps, { ticketId, force: true, test: true });
+  let info = (await db.execute(sql`select erp_mv_name, erp_sync_status, erp_sync_error from tickets where id = ${ticketId}`)).rows[0] as Row;
+  steps.push({ step: 'First sync', ok: info.erp_sync_status === 'synced' && !!info.erp_mv_name, detail: info.erp_sync_status === 'synced' ? `${first.created ? 'Created' : first.linked ? 'Linked to' : 'Updated'} ${str(info.erp_mv_name)}` : str(info.erp_sync_error) || first.stoppedBy || str(info.erp_sync_status) });
+  const mvName = str(info.erp_mv_name);
+  let passed = steps[0]!.ok;
+  let visit: Row | null = null;
+  if (passed) {
+    const second = await runWoSync(deps, { ticketId, force: true, test: true });
+    info = (await db.execute(sql`select erp_mv_name, erp_sync_status, erp_sync_error from tickets where id = ${ticketId}`)).rows[0] as Row;
+    steps.push({ step: 'Second sync (same work order again)', ok: second.created === 0 && str(info.erp_mv_name) === mvName && info.erp_sync_status === 'synced', detail: second.created ? 'A second visit was created!' : `Updated the same visit ${str(info.erp_mv_name)}` });
+    const client = new ErpnextClient(deps.erp, deps.fetchFn, deps.sleep);
+    try {
+      visit = await client.getDoc(MV, mvName);
+      const expected = payloadOf((await payloadRows(db, s, deps.tz, ticketId))[0]!, s);
+      for (const f of FSM_FIELDS) {
+        steps.push({ step: `ERPNext ${f}`, ok: norm(visit[f]) === norm(expected.custom[f]), detail: `ERPNext has "${str(visit[f])}", expected "${str(expected.custom[f])}"` });
+      }
+      steps.push({ step: 'ERPNext customer', ok: str(visit.customer) === str(t.erpnext_id), detail: `ERPNext has "${str(visit.customer)}", the work order's customer is "${str(t.erpnext_id)}"` });
+      const same: Row[] = [];
+      for await (const d of client.list(MV, ['name'], [['custom_fsm_work_order_id', '=', expected.custom.custom_fsm_work_order_id]])) same.push(d);
+      steps.push({ step: 'Visits carrying this ID', ok: same.length === 1, detail: `${same.length} (${same.map((d) => str(d.name)).join(', ')})` });
+    } catch (err) {
+      steps.push({ step: 'Read the visit back from ERPNext', ok: false, detail: (err as Error).message });
+    }
+    passed = steps.every((x) => x.ok);
+  }
+  const report = { workOrder: no, ticketId, mvName: mvName || null, url: mvName && deps.erp.url ? `${deps.erp.url}/app/maintenance-visit/${encodeURIComponent(mvName)}` : null, passed, steps, at: new Date().toISOString() };
+  const cur = await getWoSettings(db);
+  await writeJson(db, 'erp_wo_sync', { ...cur, testPassedAt: passed ? report.at : cur.testPassedAt, testTicketId: ticketId });
+  await log(db, { ticketId, direction: 'hdp_to_erp', operation: 'test', status: passed ? 'success' : 'failed', sourceDoc: no, destDoc: mvName, message: `Test ${passed ? 'passed' : 'failed'}: ${steps.map((x) => `${x.ok ? '✓' : '✗'} ${x.step}`).join(' · ')}`, reviewedBy: userId, sent: { steps } });
+  return report;
 }
 
 // ---------------------------------------------------------------- one work order: status, retry, re-create
@@ -510,107 +770,6 @@ export async function retryFailed(deps: WoDeps) {
   return runWoSync(deps);
 }
 
-// ---------------------------------------------------------------- Prepare ERPNext
-
-export async function prepareInfo(deps: WoDeps) {
-  const client = new ErpnextClient(deps.erp, deps.fetchFn, deps.sleep);
-  if (!client.isConfigured()) throw new HttpError(400, 'ERPNext is not configured. Add ERPNEXT_URL, ERPNEXT_API_KEY and ERPNEXT_API_SECRET to .env.');
-  const have = new Set<string>();
-  try {
-    for await (const f of client.list('Custom Field', ['fieldname'], [['dt', '=', MV], ['fieldname', 'like', 'custom_hdp_%']])) have.add(str(f.fieldname));
-  } catch (err) {
-    throw new HttpError(502, `Could not read Custom Fields in ERPNext: ${(err as Error).message}. The API user needs the System Manager role to prepare ERPNext.`);
-  }
-  let canReadVisits = true;
-  let visitMessage = '';
-  try {
-    for await (const _ of client.list(MV, ['name'], [])) break;
-  } catch (err) {
-    canReadVisits = false;
-    visitMessage = (err as Error).message;
-  }
-  const companies: string[] = [];
-  const salesPersons: { name: string; employee: string }[] = [];
-  try {
-    for await (const c of client.list('Company', ['name'], [])) companies.push(str(c.name));
-  } catch {
-    /* listed as empty */
-  }
-  try {
-    for await (const sp of client.list('Sales Person', ['name', 'employee', 'is_group'], [['is_group', '=', 0]])) salesPersons.push({ name: str(sp.name), employee: str(sp.employee) });
-  } catch {
-    /* listed as empty */
-  }
-  // Connection: which ERPNext user the keys belong to, and read access to each DocType the sync uses
-  let apiUser = '';
-  try {
-    apiUser = str(await client.method('frappe.auth.get_logged_user', {}));
-  } catch {
-    /* shown as unknown */
-  }
-  const NEED: [string, string][] = [
-    ['Maintenance Visit', 'create, update and submit the visits'],
-    ['Customer', 'link the visit to the customer'],
-    ['Contact', 'contact person on the visit'],
-    ['Address', 'site address on the visit'],
-    ['Project', 'project on the visit'],
-    ['Company', 'company on the visit'],
-    ['Sales Person', 'engineer on the visit (Purposes row)'],
-    ['Custom Field', 'Prepare ERPNext (System Manager)'],
-  ];
-  const checks: { doctype: string; need: string; ok: boolean; message: string }[] = [];
-  for (const [doctype, need] of NEED) {
-    if (doctype === 'Custom Field') {
-      checks.push({ doctype, need, ok: true, message: 'readable' });
-      continue;
-    }
-    try {
-      for await (const _ of client.list(doctype, ['name'], [])) break;
-      checks.push({ doctype, need, ok: true, message: 'readable' });
-    } catch (err) {
-      checks.push({ doctype, need, ok: false, message: (err as Error).message.slice(0, 200) });
-    }
-  }
-  return {
-    connection: { url: deps.erp.url, apiUser: apiUser || 'unknown', checkedAt: new Date().toISOString() },
-    checks,
-    fields: CUSTOM_FIELDS.map((f) => ({ fieldname: f.fieldname, label: f.label || f.fieldtype, fieldtype: f.fieldtype, exists: have.has(f.fieldname) })),
-    missing: CUSTOM_FIELDS.filter((f) => !have.has(f.fieldname)).length,
-    canReadVisits,
-    visitMessage,
-    companies,
-    salesPersons,
-  };
-}
-
-/** Add the missing custom fields to Maintenance Visit (each Allow on Submit). Fields that exist are left alone. */
-export async function prepareErpnext(deps: WoDeps, userId: number) {
-  const client = new ErpnextClient(deps.erp, deps.fetchFn, deps.sleep);
-  const info = await prepareInfo(deps);
-  const have = new Set(info.fields.filter((f) => f.exists).map((f) => f.fieldname));
-  const created: string[] = [];
-  let after = 'maintenance_schedule_detail';
-  for (const f of CUSTOM_FIELDS) {
-    if (!have.has(f.fieldname)) {
-      const body: Row = { dt: MV, ...f, insert_after: after };
-      if (!BREAKS.has(f.fieldtype)) body.allow_on_submit = 1;
-      if (!f.label) delete body.label;
-      try {
-        await client.insert('Custom Field', body);
-      } catch (err) {
-        await log(deps.db, { direction: 'hdp_to_erp', operation: 'prepare', status: 'failed', message: `Custom field ${f.fieldname}: ${(err as Error).message}`, attempt: 1 });
-        throw new HttpError(502, `ERPNext refused the field ${f.fieldname}: ${(err as Error).message}`);
-      }
-      created.push(f.fieldname);
-    }
-    after = f.fieldname;
-  }
-  const s = await getWoSettings(deps.db);
-  await writeJson(deps.db, 'erp_wo_sync', { ...s, fieldsReadyAt: new Date().toISOString() });
-  await log(deps.db, { direction: 'hdp_to_erp', operation: 'prepare', status: 'success', message: created.length ? `Added ${created.length} fields to Maintenance Visit.` : 'All HelpDesk fields were already in ERPNext.', reviewedBy: userId });
-  return { created, ...(await prepareInfo(deps)) };
-}
-
 // ---------------------------------------------------------------- initial sync (history)
 
 function historySql(s: WoSettings, from?: string): SQL {
@@ -635,36 +794,33 @@ type PlanRow = {
 /**
  * What the initial sync would do — nothing is written anywhere. Reads ERPNext Customers and
  * Maintenance Visits once, and classifies every older work order:
- *   create · link (a visit already carries its number) · missing customer (no ERPNext ID) ·
- *   invalid mapping (customer not in ERPNext, visit of another customer) · duplicate (2+ visits) ·
- *   validation error (what Maintenance Visit would refuse: no company / Sales Person).
- * Warnings that do not stop the sync (project or contact not sent) are listed per row.
+ *   create · link (a visit carries its ID) · missing customer (no ERPNext ID) ·
+ *   invalid mapping (customer not in ERPNext, visit of another customer / number) ·
+ *   duplicate (2+ visits with the ID, same number with another ID, or its Zoho FSM ID) ·
+ *   validation error (unmapped status, no company / Sales Person).
  */
 export async function initialPlan(deps: WoDeps, from?: string) {
   const { db } = deps;
   const s = await getWoSettings(db);
   const r = await db.execute(sql`
-    select t.id, t.ticket_no, t.status, t.created_at, c.customer_name, c.erpnext_id, t.project_id, p.name as project_ok,
+    select t.id, t.ticket_no, t.status, t.created_at, t.fsm_wo_id, c.customer_name, c.erpnext_id, t.project_id,
       ct.customer_id as contact_customer, ct.erpnext_id as contact_erp, t.customer_id,
       (select e.erpnext_employee_id from service_calls sc join call_engineers ce on ce.call_id = sc.id join engineers e on e.id = ce.engineer_id
          where sc.ticket_id = t.id and sc.status <> 'Cancelled' and ce.is_lead order by sc.scheduled_date desc nulls last, sc.id desc limit 1) as lead_employee
     from tickets t join customers c on c.id = t.customer_id
-      left join erp_projects p on p.name = t.project_id
       left join contacts ct on ct.id = t.contact_id
     where ${historySql(s, from)} order by t.id`);
   const rows = r.rows as Row[];
   const totals = (await db.execute(sql`select count(*) filter (where erp_source = 'helpdesk')::int as all_wo,
-      count(*) filter (where erp_mv_name is not null)::int as linked,
-      count(*) filter (where erp_sync_status = 'synced')::int as synced from tickets`)).rows[0] as Row;
+      count(*) filter (where erp_mv_name is not null)::int as linked from tickets`)).rows[0] as Row;
 
   const client = new ErpnextClient(deps.erp, deps.fetchFn, deps.sleep);
   const erpErrors: string[] = [];
-  // ERPNext Customers (to find IDs that no longer exist there)
   let customers: Map<string, boolean> | null = null;
-  // ERPNext Maintenance Visits by work order number
-  const byWo = new Map<string, { name: string; customer: string }[]>();
+  const byId = new Map<string, { name: string; customer: string; no: string }[]>();
+  const byNo = new Map<string, { name: string; id: string }[]>();
   let erpVisits: number | null = null;
-  let erpWithoutWo = 0;
+  let erpWithoutId = 0;
   let fieldsMissing = false;
   if (!client.isConfigured()) erpErrors.push('ERPNext is not configured.');
   else {
@@ -677,62 +833,66 @@ export async function initialPlan(deps: WoDeps, from?: string) {
     }
     try {
       erpVisits = 0;
-      for await (const d of client.list(MV, ['name', 'customer', 'custom_hdp_work_order'], [])) {
+      for await (const d of client.list(MV, ['name', 'customer', ...FSM_FIELDS], [])) {
         erpVisits++;
-        const wo = str(d.custom_hdp_work_order);
-        if (!wo) erpWithoutWo++;
-        else byWo.set(wo, [...(byWo.get(wo) ?? []), { name: str(d.name), customer: str(d.customer) }]);
+        const id = str(d.custom_fsm_work_order_id).trim();
+        const no = str(d.custom_fsm_work_order_no).trim();
+        if (!id) erpWithoutId++;
+        else byId.set(id, [...(byId.get(id) ?? []), { name: str(d.name), customer: str(d.customer), no }]);
+        if (no) byNo.set(no, [...(byNo.get(no) ?? []), { name: str(d.name), id }]);
       }
     } catch (err) {
-      // Before Prepare ERPNext the custom field does not exist: count the visits without it
-      fieldsMissing = /custom_hdp_work_order|Unknown column|not permitted|417|DataError/i.test((err as Error).message);
-      erpVisits = 0;
-      try {
-        for await (const _ of client.list(MV, ['name'], [])) erpVisits++;
-        erpWithoutWo = erpVisits;
-      } catch (err2) {
-        erpVisits = null;
-        erpErrors.push(`Maintenance Visits: ${(err2 as Error).message}`);
-      }
+      fieldsMissing = /custom_fsm|Unknown column|not permitted|417|DataError/i.test((err as Error).message);
+      erpVisits = null;
+      erpErrors.push(`Maintenance Visits: ${(err as Error).message}`);
     }
   }
   const people = new SalesPeople(client);
-  const settingsProblem = !s.company ? 'No ERPNext company chosen in Setup.' : '';
+  const statusMap = effectiveStatusMap(s);
+  const settingsProblem = !s.inspection ? 'Run Check ERPNext first.' : !s.company ? 'No ERPNext company chosen in Setup.' : '';
 
   const plan: PlanRow[] = [];
   const byStatus: Record<string, number> = {};
-  const hdpNumbers = new Set<string>();
+  const hdpIds = new Set<string>();
   for (const t of rows) {
     const wo = str(t.ticket_no);
-    hdpNumbers.add(wo);
+    const id = String(t.id);
+    hdpIds.add(id);
     byStatus[str(t.status)] = (byStatus[str(t.status)] ?? 0) + 1;
     const cust = str(t.erpnext_id);
-    const found = byWo.get(wo) ?? [];
+    const found = byId.get(id) ?? [];
+    const sameNo = (byNo.get(wo) ?? []).filter((v) => v.id !== id);
+    const fsmId = str(t.fsm_wo_id).trim();
+    const fsmVisits = fsmId ? (byId.get(fsmId) ?? []) : [];
     const warn: string[] = [];
-    if (t.project_id && !t.project_ok) warn.push(`project ${str(t.project_id)} is not in ERPNext (sent blank)`);
     if (t.contact_customer && Number(t.contact_customer) !== Number(t.customer_id)) warn.push('contact belongs to another customer (not sent)');
-    else if (t.contact_customer && !t.contact_erp) warn.push('contact is not from ERPNext (name/mobile sent as text)');
+    else if (t.contact_customer && !t.contact_erp) warn.push('contact is not from ERPNext (mobile sent as text)');
+    if (t.project_id && !s.inspection?.standard.project) warn.push('project not sent (no Project field on Maintenance Visit)');
     const base = { ticketId: Number(t.id), workOrder: wo, created: new Date(t.created_at as string).toISOString(), status: str(t.status), customer: str(t.customer_name), customerErpId: cust };
     const add = (action: PlanRow['action'], group: PlanRow['group'], visit: string, note: string) => plan.push({ ...base, action, group, visit, note: [note, ...warn].filter(Boolean).join('; ') });
     if (!cust) add('skip', 'missing-customer', '', 'Customer has no ERPNext ID');
     else if (customers && !customers.has(cust)) add('blocked', 'invalid-mapping', '', `ERPNext has no Customer "${cust}" (renamed or deleted?)`);
-    else if (found.length > 1) add('blocked', 'duplicate', found.map((f) => f.name).join(', '), `${found.length} ERPNext visits carry this number`);
+    else if (found.length > 1) add('blocked', 'duplicate', found.map((f) => f.name).join(', '), `${found.length} ERPNext visits carry this work order ID`);
+    else if (found.length === 1 && found[0]!.no && found[0]!.no !== wo) add('blocked', 'invalid-mapping', found[0]!.name, `Visit ${found[0]!.name} carries this ID but number ${found[0]!.no}`);
     else if (found.length === 1 && found[0]!.customer && found[0]!.customer !== cust) add('blocked', 'invalid-mapping', found[0]!.name, `Visit ${found[0]!.name} is for customer ${found[0]!.customer}, the work order for ${cust}`);
+    else if (!found.length && sameNo.length) add('blocked', 'duplicate', sameNo.map((v) => v.name).join(', '), `Visit ${sameNo.map((v) => v.name).join(', ')} already shows number ${wo} with another ID`);
+    else if (!found.length && fsmVisits.length) add('blocked', 'duplicate', fsmVisits.map((v) => v.name).join(', '), `Visit ${fsmVisits.map((v) => v.name).join(', ')} carries this work order's Zoho FSM ID ${fsmId}`);
     else if (settingsProblem) add('blocked', 'validation-error', found[0]?.name ?? '', settingsProblem);
+    else if (!statusMap[str(t.status)]) add('blocked', 'validation-error', found[0]?.name ?? '', `Status "${str(t.status)}" has no ERPNext status chosen`);
     else if (!((await people.forEmployee(str(t.lead_employee))) || s.salesPerson)) add('blocked', 'validation-error', found[0]?.name ?? '', 'No Sales Person: the engineer has none in ERPNext and no default is set');
-    else if (customers?.get(cust)) add(found.length ? 'link' : 'create', found.length ? 'link' : 'create', found[0]?.name ?? '', 'Note: the ERPNext Customer is disabled');
-    else if (found.length === 1) add('link', 'link', found[0]!.name, 'Visit already carries this work order number');
-    else add('create', 'create', '', '');
+    else if (found.length === 1) add('link', 'link', found[0]!.name, 'Visit already carries this work order ID');
+    else add('create', 'create', '', customers?.get(cust) ? 'Note: the ERPNext Customer is disabled' : '');
   }
-  // ERPNext visits pointing to a work order number HelpDesk Pro does not have (in scope or synced)
-  const known = new Set((await db.execute(sql`select ticket_no from tickets`)).rows.map((x) => str((x as Row).ticket_no)));
-  const orphans = [...byWo.entries()].filter(([wo]) => !known.has(wo)).map(([wo, v]) => ({ workOrder: wo, visits: v.map((x) => x.name) }));
-  const dupInErp = [...byWo.entries()].filter(([, v]) => v.length > 1).map(([wo, v]) => ({ workOrder: wo, visits: v.map((x) => x.name) }));
+  // ERPNext visits whose ID is not a HelpDesk work order (made in ERPNext, Zoho FSM IDs, …)
+  const allIds = new Set((await db.execute(sql`select id::text as id from tickets`)).rows.map((x) => str((x as Row).id)));
+  const fsmIds = new Set((await db.execute(sql`select fsm_wo_id from tickets where fsm_wo_id <> ''`)).rows.map((x) => str((x as Row).fsm_wo_id).trim()));
+  const orphans = [...byId.entries()].filter(([id]) => !allIds.has(id)).map(([id, v]) => ({ workOrderId: id, zohoFsmId: fsmIds.has(id), visits: v.map((x) => x.name) }));
+  const dupInErp = [...byId.entries()].filter(([, v]) => v.length > 1).map(([id, v]) => ({ workOrderId: id, visits: v.map((x) => x.name) }));
   const count = (g: PlanRow['group']) => plan.filter((p) => p.group === g).length;
   const sample = (g: PlanRow['group']) => plan.filter((p) => p.group === g).slice(0, 20);
   const dates = rows.map((t) => new Date(t.created_at as string).getTime());
   return {
-    settings: { company: s.company, salesPerson: s.salesPerson, syncFrom: s.syncFrom, fieldsReady: !!s.fieldsReadyAt },
+    settings: { company: s.company, salesPerson: s.salesPerson, syncFrom: s.syncFrom, checked: !!s.inspection?.ok },
     scope: { from: from ?? null, oldest: dates.length ? new Date(Math.min(...dates)).toISOString() : null, newest: dates.length ? new Date(Math.max(...dates)).toISOString() : null, byStatus },
     metrics: {
       totalWorkOrders: Number(totals.all_wo),
@@ -742,15 +902,15 @@ export async function initialPlan(deps: WoDeps, from?: string) {
       matching: count('link') + Number(totals.linked),
       toCreate: count('create'),
       toUpdate: count('link'),
-      unmatchedErp: erpWithoutWo + orphans.length,
-      duplicateCandidates: count('duplicate') + dupInErp.filter((d) => !hdpNumbers.has(d.workOrder)).length,
+      unmatchedErp: erpWithoutId + orphans.length,
+      duplicateCandidates: count('duplicate') + dupInErp.filter((d) => !hdpIds.has(d.workOrderId)).length,
       missingCustomers: count('missing-customer'),
       invalidMappings: count('invalid-mapping'),
       validationErrors: count('validation-error'),
-      withWarnings: plan.filter((p) => p.note.includes('(sent blank)') || p.note.includes('(not sent)') || p.note.includes('as text')).length,
+      withWarnings: plan.filter((p) => /\(not sent\)|as text\)/.test(p.note)).length,
     },
     samples: { create: sample('create'), link: sample('link'), duplicate: sample('duplicate'), missingCustomer: sample('missing-customer'), invalidMapping: sample('invalid-mapping'), validationError: sample('validation-error') },
-    erpnext: { visitsWithoutWorkOrder: erpWithoutWo, orphans: orphans.slice(0, 50), duplicates: dupInErp.slice(0, 50), fieldsMissing, errors: erpErrors },
+    erpnext: { visitsWithoutWorkOrder: erpWithoutId, orphans: orphans.slice(0, 50), duplicates: dupInErp.slice(0, 50), fieldsMissing, errors: erpErrors },
     plan,
   };
 }
@@ -785,9 +945,9 @@ export async function initialPreviewCsv(deps: WoDeps, from?: string) {
     ['Validation errors', m.validationErrors],
     ['Rows with warnings', m.withWarnings],
     [],
-    ['Work order', 'Created', 'Status', 'Customer', 'ERPNext customer ID', 'Planned action', 'Group', 'ERPNext visit', 'Notes'],
+    ['Work order', 'Work order ID', 'Created', 'Status', 'Customer', 'ERPNext customer ID', 'Planned action', 'Group', 'ERPNext visit', 'Notes'],
   ];
-  const body = p.plan.map((r) => [r.workOrder, r.created.slice(0, 10), r.status, r.customer, r.customerErpId, r.action, r.group, r.visit, r.note]);
+  const body = p.plan.map((r) => [r.workOrder, r.ticketId, r.created.slice(0, 10), r.status, r.customer, r.customerErpId, r.action, r.group, r.visit, r.note]);
   return [...head, ...body].map((row) => row.map(q).join(',')).join('\r\n') + '\r\n';
 }
 
@@ -821,7 +981,17 @@ export async function woHealth(db: Db) {
       count(*) filter (where operation = 'link' and status = 'success' and source_doc <> '')::int as duplicates_prevented,
       count(*) filter (where status = 'conflict' and reviewed_at is null)::int as conflicts_open
     from erp_wo_sync_log where direction = 'hdp_to_erp'`);
-  return { settings: s, state: st, counts: { ...(c.rows[0] as Row), ...(l.rows[0] as Row) }, fieldMap: FIELD_MAP };
+  return {
+    settings: s,
+    state: st,
+    counts: { ...(c.rows[0] as Row), ...(l.rows[0] as Row) },
+    fieldMap: FIELD_MAP,
+    statuses: [...TICKET_STATUSES],
+    statusMap: effectiveStatusMap(s),
+    statusOptions: statusOptions(s),
+    unmapped: s.inspection ? unmapped(s) : [],
+    readiness: readiness(s),
+  };
 }
 
 export async function woLog(db: Db, q: Record<string, unknown>) {

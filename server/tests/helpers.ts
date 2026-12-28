@@ -69,6 +69,16 @@ export function fakeErpnext() {
     down: false,
     /** ERPNext refuses to submit a Maintenance Visit with this message. */
     refuseSubmit: '',
+    /** DocType definitions: Maintenance Visit with the three existing custom_fsm_* fields (ERPNext v15 standard fields). */
+    meta: {
+      'Maintenance Visit': [
+        ...['customer', 'customer_name', 'contact_person', 'contact_mobile', 'customer_address', 'mntc_date', 'mntc_time', 'completion_status', 'maintenance_type', 'customer_feedback', 'company', 'purposes'].map((fieldname) => ({ fieldname, fieldtype: 'Data' })),
+        { fieldname: 'custom_fsm_work_order_id', label: 'FSM Work Order ID', fieldtype: 'Data', unique: 0, allow_on_submit: 0 },
+        { fieldname: 'custom_fsm_work_order_no', label: 'FSM Work Order No', fieldtype: 'Data', allow_on_submit: 0 },
+        { fieldname: 'custom_fsm_status', label: 'FSM Status', fieldtype: 'Select', options: '\nNew\nAcknowledged\nIn Progress\nVisit Required\nOn Hold\nResolved\nClosed\nCancelled', allow_on_submit: 1 },
+      ],
+      'Maintenance Visit Purpose': ['item_code', 'serial_no', 'description', 'work_done', 'service_person', 'prevdoc_doctype', 'prevdoc_docname'].map((fieldname) => ({ fieldname, fieldtype: 'Data' })),
+    } as Record<string, Record<string, unknown>[]>,
   };
   const CHILD: Record<string, string> = { 'Delivery Note Item': 'items', 'Sales Invoice Item': 'items', 'Sales Order Item': 'items', 'Serial and Batch Entry': 'entries' };
   const test = (v: unknown, op: string, want: unknown) => {
@@ -76,6 +86,7 @@ export function fakeErpnext() {
     const b = String(want ?? '').toLowerCase();
     if (op === '=') return v === want || (typeof want !== 'number' && a === b);
     if (op === 'is') return want === 'set' ? a !== '' : a === '';
+    if (op === 'in') return (want as unknown as unknown[]).map((x) => String(x).toLowerCase()).includes(a);
     if (op === 'like') return new RegExp(`^${b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*')}$`, 's').test(a);
     return false;
   };
@@ -137,7 +148,8 @@ export function fakeErpnext() {
     const ds = Number(doc.docstatus ?? 0);
     if (ds === 2) return invalid('Cannot edit cancelled document');
     if (ds === 1) {
-      const bad = Object.keys(body).filter((k) => !k.startsWith('custom_hdp_') && k !== 'docstatus');
+      const onSubmit = new Set((state.meta[doctype] ?? []).filter((f) => Number(f.allow_on_submit) === 1).map((f) => String(f.fieldname)));
+      const bad = Object.keys(body).filter((k) => !onSubmit.has(k) && k !== 'docstatus');
       if (bad.length) return invalid(`Not allowed to change ${bad.join(', ')} after submission`);
     }
     if (body.docstatus === 1 && ds === 0 && state.refuseSubmit) return invalid(state.refuseSubmit);
@@ -150,6 +162,13 @@ export function fakeErpnext() {
     if (state.status !== 200) return new Response(JSON.stringify({ exc: 'Server error' }), { status: state.status });
     if (state.down) throw new TypeError('fetch failed: connect ECONNREFUSED');
     const method = (init?.method ?? 'GET').toUpperCase();
+    // DocType definitions (frappe.desk.form.load.getdoctype) and the API user
+    if (u.pathname === '/api/method/frappe.desk.form.load.getdoctype') {
+      if (state.forbidden.includes('getdoctype')) return new Response('{"exc_type":"PermissionError"}', { status: 403 });
+      const dt = u.searchParams.get('doctype') ?? '';
+      return Response.json({ docs: Object.entries(state.meta).filter(([n]) => n === dt || n.startsWith(`${dt} `)).map(([name, fields]) => ({ name, fields })) });
+    }
+    if (u.pathname === '/api/method/frappe.auth.get_logged_user') return Response.json({ message: 'hdp-sync@dreamzcraft.test' });
     if (method === 'POST' || method === 'PUT') {
       const wm = decodeURIComponent(u.pathname).match(/\/api\/resource\/([^/]+)(?:\/(.+))?$/);
       if (!wm) return new Response('{}', { status: 404 });

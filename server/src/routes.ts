@@ -140,7 +140,7 @@ import { createLiveRunoClient } from './runo/transport.js';
 import { latestSyncLog, runErpnextSync } from './erpnext/sync.js';
 import { listSyncLogs, syncSummary } from './erpnext/sync-log.js';
 import { retrySync, runSync } from './erpnext/sync-runner.js';
-import { getWoSettings, initialConfirm, initialPreview, initialPreviewCsv, prepareErpnext, prepareInfo, retryFailed, retryTicket, reviewConflict, runWoSync, saveWoSettings, ticketSyncInfo, woHealth, woLog } from './erpnext/wo-sync.js';
+import { getWoSettings, initialConfirm, initialPreview, initialPreviewCsv, inspectErpnext, retryFailed, retryTicket, reviewConflict, runWoSync, saveWoSettings, testOne, ticketSyncInfo, woHealth, woLog } from './erpnext/wo-sync.js';
 import { activeOptions, addOption, allOptions, deleteOption, listOptionSetup, reorderOptions, updateOption } from './options/options.service.js';
 import { HttpError, invalid, notFound } from './lib/errors.js';
 import { GEOFENCE_DEFAULT, INDIAN_STATES } from './sites/constants.js';
@@ -1506,13 +1506,15 @@ export function apiRoutes(
     woAdmin(req, 'change the ERPNext work order sync');
     res.json(await saveWoSettings(db, (req.body ?? {}) as Record<string, unknown>));
   });
-  api.get('/erp-wo-sync/prepare', async (req, res) => {
-    woAdmin(req, 'prepare ERPNext');
-    res.json(await prepareInfo(woDeps()));
+  // Read-only: the Maintenance Visit fields (types, options) and access; nothing is created in ERPNext
+  api.get('/erp-wo-sync/check', async (req, res) => {
+    woAdmin(req, 'check ERPNext');
+    res.json(await inspectErpnext(woDeps()));
   });
-  api.post('/erp-wo-sync/prepare', async (req, res) => {
-    woAdmin(req, 'prepare ERPNext');
-    res.json(await prepareErpnext(woDeps(), req.user!.id));
+  // The controlled test on one work order (by number)
+  api.post('/erp-wo-sync/test', async (req, res) => {
+    woAdmin(req, 'run the sync test');
+    res.json(await testOne(woDeps(), (req.body as { workOrder?: unknown } | undefined)?.workOrder, req.user!.id));
   });
   api.post('/erp-wo-sync/run', async (_req, res) => {
     if (!(await getWoSettings(db)).enabled) throw new HttpError(400, 'The work order sync is switched off.');
