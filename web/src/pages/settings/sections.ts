@@ -49,6 +49,10 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     ],
   },
   {
+    title: 'System Settings',
+    links: [{ to: '/settings/error-management', label: 'Error Management', hint: 'Error monitoring, severity rules, alerts, escalation, retention, retry', adminOnly: true }],
+  },
+  {
     title: 'Integrations',
     links: [
       { to: '/sync-log', label: 'ERPNext Sync', hint: 'Customers, contacts, sites, holidays — status and retry', doc: 'Sync Log' },

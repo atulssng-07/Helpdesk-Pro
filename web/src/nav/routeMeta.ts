@@ -83,6 +83,8 @@ const NODES: RouteNode[] = [
   // Settings
   R('/settings', 'Settings', undefined, 'settings'),
   R('/settings/guides', 'Module Instructions', '/settings', 'guides'),
+  R('/settings/error-management', 'Error Management', '/settings'),
+  R('/system/error-logs', 'Error Logs'),
   R('/users', 'User Management', '/settings', 'users', 'User'),
   R('/permissions', 'Role Permissions', '/settings', 'permissions', 'Role'),
   R('/sla', 'SLA Policies', '/settings', 'sla', 'SLA Policy'),

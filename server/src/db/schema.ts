@@ -2220,3 +2220,97 @@ export const passwordResets = pgTable(
   },
   (t) => [index('password_resets_user_idx').on(t.userId)],
 );
+
+// ---------------------------------------------------------------------------------------------
+// Error Management: one row per distinct open error (repeats are grouped), every occurrence,
+// and a timeline of every action. Messages are sanitized before they are stored.
+// ---------------------------------------------------------------------------------------------
+export const ERROR_CATEGORIES = ['User input', 'Validation', 'API', 'Integration', 'Database', 'Permission', 'System'] as const;
+export const ERROR_SEVERITIES = ['Critical', 'High', 'Medium', 'Low'] as const;
+export const ERROR_SOURCES = ['Frontend', 'Backend', 'API', 'Database', 'Background Job'] as const;
+export const ERROR_STATUSES = ['New', 'Acknowledged', 'Investigating', 'Resolved', 'Ignored'] as const;
+
+export const errorLogs = pgTable(
+  'error_logs',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    code: varchar('code', { length: 20 }).notNull().unique(), // ERR-000123
+    fingerprint: varchar('fingerprint', { length: 64 }).notNull(),
+    title: varchar('title', { length: 300 }).notNull(),
+    message: text('message').notNull().default(''),
+    category: varchar('category', { length: 20 }).notNull(),
+    module: varchar('module', { length: 60 }).notNull().default('System'),
+    page: varchar('page', { length: 300 }).notNull().default(''),
+    fieldName: varchar('field_name', { length: 120 }).notNull().default(''),
+    recordId: varchar('record_id', { length: 60 }).notNull().default(''),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }), // first user
+    role: varchar('role', { length: 200 }).notNull().default(''),
+    severity: varchar('severity', { length: 10 }).notNull(),
+    source: varchar('source', { length: 20 }).notNull(),
+    operation: varchar('operation', { length: 200 }).notNull().default(''), // e.g. POST /api/customers/:id/assets
+    httpStatus: integer('http_status'),
+    assignedTo: integer('assigned_to').references(() => users.id, { onDelete: 'set null' }),
+    status: varchar('status', { length: 15 }).notNull().default('New'),
+    resolutionNotes: text('resolution_notes').notNull().default(''),
+    resolvedBy: integer('resolved_by').references(() => users.id, { onDelete: 'set null' }),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    occurrences: integer('occurrences').notNull().default(1),
+    firstAt: timestamp('first_at', { withTimezone: true }).notNull().defaultNow(),
+    lastAt: timestamp('last_at', { withTimezone: true }).notNull().defaultNow(),
+    traceId: varchar('trace_id', { length: 40 }).notNull(), // latest occurrence
+    technical: text('technical').notNull().default(''), // sanitized stack / details: Admin only
+    retry: text('retry'), // JSON { kind, ... } when a safe retry exists
+    notifiedAt: timestamp('notified_at', { withTimezone: true }),
+    escalatedAt: timestamp('escalated_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    // Repeats of an open error are grouped into one row
+    uniqueIndex('error_logs_open_fp').on(t.fingerprint).where(sql`${t.status} in ('New', 'Acknowledged', 'Investigating')`),
+    index('error_logs_last_idx').on(t.lastAt),
+    index('error_logs_status_idx').on(t.status, t.severity),
+    index('error_logs_module_idx').on(t.module),
+    index('error_logs_category_idx').on(t.category),
+    index('error_logs_assigned_idx').on(t.assignedTo),
+    index('error_logs_trace_idx').on(t.traceId),
+  ],
+);
+
+export const errorOccurrences = pgTable(
+  'error_occurrences',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    logId: bigint('log_id', { mode: 'number' }).notNull().references(() => errorLogs.id, { onDelete: 'cascade' }),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    role: varchar('role', { length: 200 }).notNull().default(''),
+    page: varchar('page', { length: 300 }).notNull().default(''),
+    recordId: varchar('record_id', { length: 60 }).notNull().default(''),
+    traceId: varchar('trace_id', { length: 40 }).notNull(),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('error_occ_log_idx').on(t.logId, t.at), index('error_occ_user_idx').on(t.userId, t.at), index('error_occ_trace_idx').on(t.traceId)],
+);
+
+export const errorLogEvents = pgTable(
+  'error_log_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    logId: bigint('log_id', { mode: 'number' }).notNull().references(() => errorLogs.id, { onDelete: 'cascade' }),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+    action: varchar('action', { length: 30 }).notNull(), // created | viewed | status | assigned | severity | note | escalated | retry | notified | reopened
+    detail: text('detail').notNull().default(''),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('error_events_log_idx').on(t.logId, t.at)],
+);
+
+/** Deleted error logs (Admin, resolved/ignored only, or retention): who, when, what. */
+export const errorLogDeletions = pgTable('error_log_deletions', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  code: varchar('code', { length: 20 }).notNull(),
+  title: varchar('title', { length: 300 }).notNull(),
+  status: varchar('status', { length: 15 }).notNull(),
+  byUser: integer('by_user').references(() => users.id, { onDelete: 'set null' }), // null = retention
+  reason: text('reason').notNull().default(''),
+  at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+});

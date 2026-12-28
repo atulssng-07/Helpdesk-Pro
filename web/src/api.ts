@@ -12,12 +12,21 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`/api${path}`, {
-    method,
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'HelpDeskPro' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, {
+      method,
+      credentials: 'same-origin',
+      // X-HDP-Page: which screen made the request (shown in the Error Log)
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'HelpDeskPro', 'X-HDP-Page': window.location.pathname },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch (e) {
+    // Server not reachable (offline, server down): recorded when it is back, and shown to the user
+    reportClientError({ kind: 'network', message: `${method} ${path.split('?')[0]!.replace(/\/\d+(?=\/|$)/g, '/:id')}: ${e instanceof Error ? e.message : String(e)}` });
+    window.dispatchEvent(new CustomEvent('hdp:error', { detail: { status: 0, message: 'The server cannot be reached. Check your internet connection and try again.', path } }));
+    throw new ApiError('The server cannot be reached. Check your internet connection and try again.', 0);
+  }
   // Something was saved: record pages refresh their Activity list
   if (method !== 'GET' && res.ok && !path.startsWith('/records/') && !path.startsWith('/my/locations')) window.dispatchEvent(new Event('hdp:changed'));
   if (res.status === 204) return undefined as T;
@@ -25,9 +34,36 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/auth/login')) window.dispatchEvent(new Event('hdp:logged-out'));
+    // Error pop-ups / field help (components/ErrorCenter.tsx)
+    if (res.status >= 500) window.dispatchEvent(new CustomEvent('hdp:error', { detail: { status: res.status, message: data.error, traceId: data.traceId, path } }));
+    else if (res.status === 422 && data.fields && Object.keys(data.fields).length && method !== 'GET') window.dispatchEvent(new CustomEvent('hdp:validation', { detail: { fields: data.fields, message: data.error } }));
     throw new ApiError(data.error ?? `Request failed (${res.status})`, res.status, data.fields ?? {}, data);
   }
   return data as T;
+}
+
+/** Screen-side errors (JavaScript exceptions, crashed screens, server unreachable) → Error Log. Never throws; throttled. */
+let lastReports: number[] = [];
+const pendingReports: unknown[] = [];
+export function reportClientError(e: { kind: 'exception' | 'render' | 'network' | 'chunk'; message: string; stack?: string; component?: string }) {
+  try {
+    const now = Date.now();
+    lastReports = lastReports.filter((t) => now - t < 60_000);
+    if (lastReports.length >= 10) return;
+    lastReports.push(now);
+    const body = { ...e, message: e.message.slice(0, 2000), stack: e.stack?.slice(0, 6000), page: window.location.pathname };
+    const send = (b: unknown) =>
+      fetch('/api/client-errors', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'HelpDeskPro' }, body: JSON.stringify(b) }).then(
+        (r) => r.ok,
+        () => false,
+      );
+    void send(body).then((ok) => {
+      if (!ok && e.kind === 'network' && pendingReports.length < 5) pendingReports.push(body); // sent when the server is back
+      else if (ok) while (pendingReports.length) void send(pendingReports.shift());
+    });
+  } catch {
+    /* never */
+  }
 }
 
 // ---- Shapes the API returns ---------------------------------------------

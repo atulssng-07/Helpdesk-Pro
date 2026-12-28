@@ -140,7 +140,8 @@ import { createLiveRunoClient } from './runo/transport.js';
 import { latestSyncLog, runErpnextSync } from './erpnext/sync.js';
 import { listSyncLogs, syncSummary } from './erpnext/sync-log.js';
 import { retrySync, runSync } from './erpnext/sync-runner.js';
-import { dnLog, dnStatus, preview as dnPreview, saveDnSettings, startImport as dnStartImport, testDn } from './erpnext/dn-assets.js';
+import { dnLog, dnStatus, importOne as dnImportOne, preview as dnPreview, saveDnSettings, startImport as dnStartImport, testDn } from './erpnext/dn-assets.js';
+import * as errs from './errors/error-logs.service.js';
 import { getWoSettings, initialConfirm, initialPreview, initialPreviewCsv, inspectErpnext, retryFailed, retryTicket, reviewConflict, runWoSync, saveWoSettings, testOne, ticketSyncInfo, woHealth, woLog } from './erpnext/wo-sync.js';
 import { activeOptions, addOption, allOptions, deleteOption, listOptionSetup, reorderOptions, updateOption } from './options/options.service.js';
 import { HttpError, invalid, notFound } from './lib/errors.js';
@@ -1545,6 +1546,43 @@ export function apiRoutes(
     dnAdmin(req);
     res.json(await dnLog(db, { action: req.query.action ? String(req.query.action) : undefined, q: req.query.q ? String(req.query.q) : undefined, page: Number(req.query.page) || 1 }));
   });
+
+  // ---- Error Management (visibility enforced in the service) ----
+  const ev = (req: Request) => ({ userId: req.user!.id, access: req.access! });
+  const errRetry: errs.RetryRunner = async (spec, userId) => {
+    if (spec.kind === 'wo-sync') {
+      const r = await retryTicket(woDeps(), spec.ticketId);
+      return `${r.created} created, ${r.linked} linked, ${r.updated} updated, ${r.failed} failed${r.stoppedBy ? ` (stopped: ${r.stoppedBy})` : ''}`;
+    }
+    if (spec.kind === 'dn-import') {
+      const r = await dnImportOne(dnDeps(), spec.deliveryNote, userId);
+      if (r.failed) throw new Error(r.errors.join('; ').slice(0, 500) || `${r.failed} item(s) failed`);
+      return `${r.created} created, ${r.linked} linked, ${r.updated} updated, ${r.attention} need attention`;
+    }
+    const log = await retrySync(syncDeps, spec.logId, userId);
+    if (log.status !== 'success') throw new Error(`${log.entity} sync ${log.status}: ${log.message ?? ''}`.slice(0, 500));
+    return `${log.entity}: ${log.createdCount} created, ${log.updatedCount} updated`;
+  };
+  api.get('/error-logs', async (req, res) => res.json(await errs.listErrors(db, ev(req), req.query)));
+  api.get('/error-logs/summary', async (req, res) => res.json(await errs.errorSummary(db, ev(req), req.query, config.timezone)));
+  api.get('/error-logs/facets', async (req, res) => res.json(await errs.errorFacets(db, ev(req))));
+  api.get('/error-logs/alerts', async (req, res) => res.json(await errs.errorAlerts(db, ev(req))));
+  api.get('/error-logs/settings', async (req, res) => res.json(await errs.readErrorSettings(db, ev(req))));
+  api.put('/error-logs/settings', async (req, res) => res.json(await errs.saveErrorSettings(db, ev(req), req.body)));
+  api.get('/error-logs/deletions', async (req, res) => res.json(await errs.deletionHistory(db, ev(req))));
+  api.get('/error-logs/:logId', async (req, res) => res.json(await errs.errorDetail(db, ev(req), id(req, 'logId', 'Error Log'))));
+  api.post('/error-logs/:logId/status', async (req, res) => res.json(await errs.setStatus(db, ev(req), id(req, 'logId', 'Error Log'), req.body)));
+  api.post('/error-logs/:logId/assign', async (req, res) => res.json(await errs.assignError(db, ev(req), id(req, 'logId', 'Error Log'), req.body)));
+  api.post('/error-logs/:logId/severity', async (req, res) => res.json(await errs.setSeverity(db, ev(req), id(req, 'logId', 'Error Log'), req.body)));
+  api.post('/error-logs/:logId/note', async (req, res) => res.json(await errs.addNote(db, ev(req), id(req, 'logId', 'Error Log'), req.body)));
+  api.post('/error-logs/:logId/escalate', async (req, res) => res.json(await errs.escalateError(db, ev(req), id(req, 'logId', 'Error Log'), req.body)));
+  api.post('/error-logs/:logId/acknowledge', async (req, res) => res.json(await errs.acknowledgeError(db, ev(req), id(req, 'logId', 'Error Log'))));
+  api.post('/error-logs/:logId/retry', async (req, res) => res.json(await errs.retryError(db, ev(req), id(req, 'logId', 'Error Log'), errRetry)));
+  api.delete('/error-logs/:logId', async (req, res) => {
+    await errs.deleteError(db, ev(req), id(req, 'logId', 'Error Log'), { reason: req.body?.reason ?? req.query.reason });
+    res.status(204).end();
+  });
+  api.post('/client-errors', async (req, res) => res.json(errs.clientError({ userId: req.user!.id, roles: req.access!.roles }, req.body)));
 
   api.get('/tickets/:ticketId/erp-sync', async (req, res) => {
     const t = await getTicket(db, Number(req.params.ticketId));
