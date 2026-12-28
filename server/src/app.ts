@@ -12,6 +12,8 @@ import type { Config } from './config.js';
 import type { Db } from './db/client.js';
 import type { FetchFn } from './erpnext/client.js';
 import { HttpError } from './lib/errors.js';
+import { registerSecrets, setErrorDb } from './errors/capture.js';
+import { captureHttp } from './errors/http.js';
 import { apiRoutes } from './routes.js';
 import type { RoutingFetch } from './maps/routing.js';
 import { configureMail, type MailSender } from './communications/comms.service.js';
@@ -34,6 +36,9 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
   configurePush(config.vapid, pushSender);
   // Email: SMTP from .env, or a fake in tests
   configureMail(config.mail, mailSender);
+  // Error Log: write in the background to this database; mask configured secrets in every entry
+  setErrorDb(db);
+  registerSecrets(config);
   const app = express();
   app.disable('x-powered-by');
   if (config.trustProxy) app.set('trust proxy', 1);
@@ -106,12 +111,15 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
   }
 
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof HttpError) {
-      res.status(err.status).json({ error: err.message, ...(err.fields ? { fields: err.fields } : {}), ...(err.data ?? {}) });
+      // Error Log (never blocks; 404 and the like are not logged)
+      const traceId = captureHttp(req, err, err.status, err.fields, err.message);
+      res.status(err.status).json({ error: err.message, ...(err.fields ? { fields: err.fields } : {}), ...(err.data ?? {}), ...(traceId && err.status >= 500 ? { traceId } : {}) });
       return;
     }
     if ((err as { type?: string }).type === 'entity.too.large') {
+      captureHttp(req, err, 413, { file: 'File too large' }, 'File upload refused: too large');
       res.status(413).json({ error: `The file is larger than ${Math.round(config.maxUploadBytes / 1024 / 1024)} MB.`, fields: { file: `The file is larger than ${Math.round(config.maxUploadBytes / 1024 / 1024)} MB.` } });
       return;
     }
@@ -120,7 +128,8 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
       return;
     }
     console.error(err);
-    res.status(500).json({ error: 'Something went wrong on the server. It has been logged.' });
+    const traceId = captureHttp(req, err, 500);
+    res.status(500).json({ error: `Something went wrong on the server. It has been logged${traceId ? ` (reference ${traceId})` : ''}.`, ...(traceId ? { traceId } : {}) });
   });
 
   return app;

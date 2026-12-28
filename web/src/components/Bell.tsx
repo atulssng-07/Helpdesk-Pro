@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { api, formatDateTime } from '../api';
+import { useErrorAlerts } from './errorAlerts';
 
 export type NoticeRow = { id: number; kind: string; title: string; body: string; link: string; readAt: string | null; createdAt: string };
 
@@ -11,6 +12,8 @@ export function Bell() {
   const [unread, setUnread] = useState(0);
   const [items, setItems] = useState<NoticeRow[]>([]);
   const box = useRef<HTMLDivElement>(null);
+  const [tab, setTab] = useState<'all' | 'notices' | 'errors'>('all');
+  const errs = useErrorAlerts();
 
   const load = useCallback(() => {
     api<{ unread: number; items: NoticeRow[] }>('GET', '/notifications?limit=12')
@@ -67,6 +70,11 @@ export function Bell() {
           <path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-2 2v1h18v-1l-2-2Z" />
         </svg>
         {unread > 0 && <span className="bell-count">{unread > 99 ? '99+' : unread}</span>}
+        {errs.critical > 0 && (
+          <span className="bell-crit" title={`${errs.critical} critical error(s) open`}>
+            !
+          </span>
+        )}
       </button>
       {open && (
         <div className="bell-panel" role="dialog" aria-label="Notifications">
@@ -78,12 +86,50 @@ export function Bell() {
               </button>
             )}
           </div>
-          {items.length === 0 && <p className="muted small" style={{ padding: 12 }}>Nothing yet.</p>}
+          <div className="bell-tabs" role="tablist">
+            {(
+              [
+                ['all', 'All'],
+                ['notices', 'Notifications'],
+                ['errors', `Errors${errs.open ? ` (${errs.open})` : ''}`],
+              ] as const
+            ).map(([k, l]) => (
+              <button key={k} type="button" role="tab" aria-selected={tab === k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>
+                {l}
+              </button>
+            ))}
+          </div>
+          {tab === 'errors' && (
+            <>
+              {errs.items.length === 0 && <p className="muted small" style={{ padding: 12 }}>No open errors for you.</p>}
+              <ul>
+                {errs.items.map((e) => (
+                  <li key={`e${e.id}`} className={`unread sev-${e.severity.toLowerCase()}`}>
+                    <button type="button" onClick={() => (setOpen(false), navigate(`/system/error-logs?open=${e.id}`))}>
+                      <span className="bell-title">
+                        <span className={`badge sev sev-${e.severity.toLowerCase()}`}>{e.severity}</span> {e.module}
+                      </span>
+                      <span className="bell-body">
+                        <span className="mono">{e.code}</span> {e.title}
+                      </span>
+                      <span className="muted small">
+                        {formatDateTime(e.lastAt)} · {e.status}
+                        {e.occurrences > 1 ? ` · ${e.occurrences}×` : ''}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          {tab !== 'errors' && items.filter((n) => tab === 'all' || n.kind !== 'error').length === 0 && <p className="muted small" style={{ padding: 12 }}>Nothing yet.</p>}
           <ul>
-            {items.map((n) => (
+            {(tab === 'errors' ? [] : items.filter((n) => tab === 'all' || n.kind !== 'error')).map((n) => (
               <li key={n.id} className={n.readAt ? '' : 'unread'}>
                 <button type="button" onClick={() => openItem(n)}>
-                  <span className="bell-title">{n.title}</span>
+                  <span className="bell-title">
+                    {n.kind === 'error' && <span className="badge sev sev-high">Error</span>} {n.title}
+                  </span>
                   <span className="bell-body">{n.body}</span>
                   <span className="muted small">{formatDateTime(n.createdAt)}</span>
                 </button>
@@ -91,9 +137,15 @@ export function Bell() {
             ))}
           </ul>
           <div className="bell-foot">
-            <Link to="/notifications" onClick={() => setOpen(false)}>
-              All notifications &amp; phone setup
-            </Link>
+            {tab === 'errors' ? (
+              <Link to="/system/error-logs" onClick={() => setOpen(false)}>
+                Open Error Logs
+              </Link>
+            ) : (
+              <Link to="/notifications" onClick={() => setOpen(false)}>
+                All notifications &amp; phone setup
+              </Link>
+            )}
           </div>
         </div>
       )}

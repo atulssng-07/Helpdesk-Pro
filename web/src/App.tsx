@@ -39,6 +39,8 @@ const Account = lazy(() => import('./pages/Account').then((m) => ({ default: m.A
 const UserList = lazy(() => import('./pages/UserList').then((m) => ({ default: m.UserList })));
 const AssetForm = lazy(() => import('./pages/AssetForm').then((m) => ({ default: m.AssetForm })));
 const AssetList = lazy(() => import('./pages/AssetList').then((m) => ({ default: m.AssetList })));
+const ErrorLogs = lazy(() => import('./pages/ErrorLogs').then((m) => ({ default: m.ErrorLogs })));
+const ErrorManagement = lazy(() => import('./pages/settings/ErrorManagement').then((m) => ({ default: m.ErrorManagement })));
 const AssetImport = lazy(() => import('./pages/AssetImport').then((m) => ({ default: m.AssetImport })));
 const ContactForm = lazy(() => import('./pages/ContactForm').then((m) => ({ default: m.ContactForm })));
 const EngineerForm = lazy(() => import('./pages/EngineerForm').then((m) => ({ default: m.EngineerForm })));
@@ -274,6 +276,8 @@ export function App() {
           <Route path="/projects/:projectId" element={page(<ProjectDashboard />)} />
           <Route path="/settings/projects" element={page(<ProjectSettings />)} />
           <Route path="/settings/erp-wo-sync" element={page(<ErpWoSync />)} />
+          <Route path="/settings/error-management" element={page(<ErrorManagement />)} />
+          <Route path="/system/error-logs" element={page(<ErrorLogs />)} />
           <Route path="/settings/feedback" element={page(<FeedbackSettingsPage />)} />
           <Route path="/serials" element={page(<SerialSearch />)} />
           <Route path="/serials/:serial" element={page(<SerialPage />)} />

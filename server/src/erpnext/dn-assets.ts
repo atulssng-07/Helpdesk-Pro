@@ -16,6 +16,7 @@ import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
 import { appSettings, assets, customers, erpDnAssetLog, sites } from '../db/schema.js';
 import { HttpError } from '../lib/errors.js';
+import { captureError, cleanStack } from '../errors/capture.js';
 import { activeOptions } from '../options/options.service.js';
 import type { ErpnextSettings } from '../config.js';
 import { ErpnextClient, ErpnextError, type FetchFn } from './client.js';
@@ -332,6 +333,7 @@ async function applyItem(db: Db, p: PlanItem, mode: string, runId: string, userI
     sum.failed++;
     sum.errors.push(`${p.deliveryNote} / ${p.itemCode}${p.serialNo ? ` / ${p.serialNo}` : ''}: ${msg}`);
     await log('failed', msg);
+    captureError({ title: 'Asset import failed for a delivered item', message: `${p.deliveryNote} / ${p.itemCode}${p.serialNo ? ` / ${p.serialNo}` : ''}: ${msg}`, category: 'Integration', severity: 'Medium', source: mode === 'test' ? 'API' : 'Background Job', module: 'Assets', operation: 'dn-import: item', recordId: p.deliveryNote, userId, retry: { kind: 'dn-import', deliveryNote: p.deliveryNote } });
   }
 }
 
@@ -476,6 +478,7 @@ async function runImport(d: DnDeps, o: { runId: string; mode: string; userId: nu
         const msg = e instanceof Error ? e.message : String(e);
         sum.errors.push(`${n.name}: ${msg}`);
         await d.db.insert(erpDnAssetLog).values({ runId: o.runId, mode: o.mode, deliveryNote: n.name, action: 'failed', message: msg.slice(0, 500), byUser: o.userId });
+        captureError({ title: 'Asset import failed for a Delivery Note', message: `${n.name}: ${msg}`, category: 'Integration', source: o.mode === 'schedule' ? 'Background Job' : 'API', module: 'Assets', operation: 'dn-import: delivery note', recordId: n.name, userId: o.userId, retry: { kind: 'dn-import', deliveryNote: n.name } });
       }
       if (n.modified && (!newest || n.modified > newest)) newest = n.modified;
       if (sum.deliveryNotes % 10 === 0) await setState(d.db, { progress: `${sum.deliveryNotes} Delivery Notes read, ${sum.created} assets created…` });
@@ -484,6 +487,7 @@ async function runImport(d: DnDeps, o: { runId: string; mode: string; userId: nu
     if (o.mode === 'schedule' && newest) await writeJson(d.db, 'erp_dn_assets', { ...(await getDnSettings(d.db)), watermark: newest });
   } catch (e) {
     await setState(d.db, { running: false, finishedAt: new Date().toISOString(), progress: '', last: sum, error: e instanceof Error ? e.message : String(e) });
+    captureError({ title: 'Asset import stopped', message: e instanceof Error ? e.message : String(e), category: 'Integration', source: o.mode === 'schedule' ? 'Background Job' : 'API', module: 'Assets', operation: 'dn-import: run', userId: o.userId, technical: cleanStack(e) });
   }
   return sum;
 }
@@ -554,3 +558,19 @@ export async function dnLog(db: Db, raw: { action?: string; q?: string; page?: n
   return { items: rows.rows, page };
 }
 
+
+/** Re-import one Delivery Note (Error Log → Retry). Safe to repeat: existing assets are never duplicated. */
+export async function importOne(d: DnDeps, name: string, userId: number) {
+  const s = await getDnSettings(d.db);
+  if (!s.testPassedAt) throw new HttpError(409, 'Test one Delivery Note first (Assets → Import from ERPNext).');
+  const cats = (await activeOptions(d.db)).assetCategories ?? [];
+  const dn = await new Reader(client(d)).dn(name);
+  if (!dn) throw new HttpError(404, `Delivery Note ${name} was not found in ERPNext.`);
+  const runId = randomUUID();
+  const sum = emptySummary(runId, 'retry');
+  sum.deliveryNotes = 1;
+  const plan = await planDn(d.db, dn, s, cats);
+  sum.eligible = plan.length;
+  for (const p of plan) await applyItem(d.db, p, 'retry', runId, userId, sum);
+  return sum;
+}

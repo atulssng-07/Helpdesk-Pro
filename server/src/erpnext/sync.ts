@@ -2,6 +2,7 @@
  * ERPNext -> HelpDesk Pro sync for Customer (1.1) and Contact (1.2).
  * Each run writes one sync_logs row, success or failure.
  */
+import { captureError } from '../errors/capture.js';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { ErpnextSettings } from '../config.js';
 import { writeContact } from '../customers/contacts.service.js';
@@ -281,6 +282,22 @@ export async function runErpnextSync(
   }
   // Projects after customers (a project links to its customer)
   if (!options.only || options.only === 'projects') logs.push(await syncProjects(db, client, settings, options.full, options));
+  // Error Log: one entry per failed entity (grouped while open); retry = re-run that sync
+  for (const l of logs)
+    if (l.status !== 'success')
+      captureError({
+        title: `ERPNext ${l.entity} synchronization ${l.status}`,
+        message: l.message ?? '',
+        category: 'Integration',
+        source: options.trigger === 'manual' || options.trigger === 'retry' ? 'API' : 'Background Job',
+        module: 'ERPNext Synchronization',
+        operation: `sync: ${l.entity}`,
+        recordId: l.id,
+        userId: options.by ?? null,
+        severity: l.status === 'partial' ? 'Medium' : 'High',
+        retry: { kind: 'erp-sync', logId: l.id },
+        silent: true, // the sync log already alerts (sync.failed); no second alert
+      });
   return { configured: true, logs, ok: logs.every((l) => l.status === 'success') };
 }
 

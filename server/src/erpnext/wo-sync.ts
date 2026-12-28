@@ -23,6 +23,7 @@
  * work here (retry with back-off). Conflicts (our fields changed in ERPNext since our last write)
  * are applied by the ownership rule (HelpDesk Pro owns them) and logged for review, never silent.
  */
+import { captureError } from '../errors/capture.js';
 import { createHash } from 'node:crypto';
 import { and, eq, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db/client.js';
@@ -532,6 +533,17 @@ async function pushOne(deps: WoDeps, client: ErpnextClient, s: WoSettings, peopl
     await db.execute(sql`update tickets set erp_sync_status = 'failed', erp_sync_error = ${message}, erp_attempts = ${attempt},
       erp_next_retry_at = ${next ? next.toISOString() : null}::timestamptz, erp_attempt_hash = ${retryable ? null : hash} where id = ${ticketId}`);
     await log(db, { ticketId, customerId, direction: 'hdp_to_erp', operation, status: 'failed', sourceDoc: wo, destDoc: mvName, message: retryable ? `${message} — will retry in ${wait} min` : message, attempt, nextRetryAt: next });
+    captureError({
+      title: retryable ? 'ERPNext not reachable: Maintenance Visit sync failed' : 'ERPNext refused the Maintenance Visit',
+      message: `${wo}: ${message}`,
+      category: 'Integration',
+      severity: retryable ? 'High' : 'Medium',
+      source: 'Background Job',
+      module: 'ERPNext Synchronization',
+      operation: `wo-sync: ${operation}`,
+      recordId: wo,
+      retry: { kind: 'wo-sync', ticketId },
+    });
     return 'failed' as const;
   };
   const block = async (status: 'skipped' | 'conflict', operation: string, message: string, dest = mvName) => {

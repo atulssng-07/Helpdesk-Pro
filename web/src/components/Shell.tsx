@@ -29,7 +29,7 @@ import {
   type LucideIcon,
   FileCheck2,
   PhoneCall,
-  ScanBarcode, MessageSquareHeart, FolderKanban } from 'lucide-react';
+  ScanBarcode, MessageSquareHeart, FolderKanban, ShieldAlert } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router';
 import { api, type User } from '../api';
@@ -39,6 +39,7 @@ import { GuideProvider, PageNav } from './PageNav';
 import { Logo, useBranding } from '../branding';
 import { SETTINGS_SECTIONS } from '../pages/settings/sections';
 import { Bell } from './Bell';
+import { ErrorBoundary, ErrorCenter } from './ErrorCenter';
 
 type Item = { to: string; label: string; icon: LucideIcon; show: (u: User) => boolean; end?: boolean };
 type Group = { title: string; items: Item[] };
@@ -183,6 +184,15 @@ export function Shell({ children }: { children: ReactNode }) {
               )}
             </div>
           ))}
+          {(user.isAdmin || user.roles.includes('Director') || user.roles.includes('Manager')) && (
+            <div className="sidebar-group">
+              {!collapsed && <div className="sidebar-title">System Management</div>}
+              <NavLink to="/system/error-logs" title={collapsed ? 'Error Logs' : undefined}>
+                <ShieldAlert size={18} strokeWidth={1.8} aria-hidden="true" />
+                <span>Error Logs</span>
+              </NavLink>
+            </div>
+          )}
           {canSeeSettings(user) && (
             <div className="sidebar-group">
               {!collapsed && <div className="sidebar-title">Admin</div>}
@@ -212,8 +222,9 @@ export function Shell({ children }: { children: ReactNode }) {
         </header>
         <main className="container">
           <PageNav />
-          {children}
+          <ErrorBoundary resetKey={pathname}>{children}</ErrorBoundary>
         </main>
+        <ErrorCenter />
       </div>
     </div>
     </GuideProvider>
