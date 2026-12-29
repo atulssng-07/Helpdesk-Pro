@@ -127,7 +127,7 @@ export function sanitize(text: unknown, max = 4000): string {
     // personal data
     .replace(/\b([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g, '$1***@$2')
     .replace(/(?<![\w-])(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?![\w-])/g, (m) => `******${m.replace(/\D/g, '').slice(-4)}`);
-  return s.length > max ? `${s.slice(0, max)}…` : s;
+  return s.length > max ? (max > 0 ? `${s.slice(0, max - 1)}…` : '') : s;
 }
 
 /** Stack trace without node_modules noise and without absolute paths. */
@@ -217,8 +217,9 @@ async function flush() {
       try {
         await write(dbRef, item);
       } catch (e) {
-        // The logger must not log itself: console only
-        console.error('[error-log] could not record an error:', e instanceof Error ? e.message : e);
+        // The logger must not log itself: console only (with sanitized PG SQLSTATE if present)
+        const pgCode = (e as { code?: string; cause?: { code?: string } }).code ?? (e as { cause?: { code?: string } }).cause?.code;
+        console.error(`[error-log] could not record an error${pgCode ? ` [PG ${pgCode}]` : ''}:`, e instanceof Error ? e.message : e);
       }
     }
     if (dropped) {

@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { WhatsAppSend } from '../../components/WhatsAppSend';
+import { EscalationBadgeCard } from '../../components/EscalationBadgeCard';
 import { api, ApiError, CALL_STATUS_BADGE, formatDate, formatDateTime, formatMoney, getMeta, PRIORITY_BADGE, shortDay, SLA_BADGE, STATUS_BADGE, type Meta, type Ticket } from '../../api';
 import { Can, useCan } from '../../App';
 
@@ -176,6 +177,8 @@ function TicketDetailInner() {
           This customer is <b>Blocked</b> in ERPNext.
         </div>
       )}
+
+      <EscalationBadgeCard sourceType="ticket" sourceId={t.id} />
 
       {/* Status moves */}
       {moves.length > 0 && (

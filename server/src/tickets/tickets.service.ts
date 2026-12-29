@@ -364,7 +364,8 @@ export async function bulkAssignAgent(db: Db, raw: unknown, ctx: Ctx) {
       continue;
     }
     const updated = await db.transaction(async (tx) => {
-      const [u] = await tx.update(tickets).set({ agentId, updatedAt: new Date(), updatedBy: ctx.userId }).where(eq(tickets.id, id)).returning();
+      const now = new Date();
+      const [u] = await tx.update(tickets).set({ agentId, assignedAt: agentId ? now : null, updatedAt: now, updatedBy: ctx.userId }).where(eq(tickets.id, id)).returning();
       await log(tx, id, 'Assignment', agentId ? `Assigned to ${await userName(tx, agentId)} (bulk).` : 'Unassigned (bulk).', ctx.userId);
       return u!;
     });
@@ -905,6 +906,7 @@ export async function createTicket(db: Db, raw: unknown, ctx: Ctx) {
         slaPolicyId: policy.id,
         responseDueAt: due.responseDueAt,
         resolutionDueAt: due.resolutionDueAt,
+        assignedAt: values.agentId ? createdAt : null,
         status: 'New',
         createdAt,
         updatedAt: createdAt,
@@ -968,14 +970,17 @@ export async function updateTicket(db: Db, ticketId: number, raw: unknown, ctx: 
   const due = recalc ? await dueTimes(db, policy.id, values.priority, current.createdAt, current.slaPausedMinutes, ctx.timezone) : null;
 
   const updated = await db.transaction(async (tx) => {
+    const now = new Date();
+    const assignedChanged = values.agentId !== current.agentId;
     const [row] = await tx
       .update(tickets)
       .set({
         ...values,
+        ...(assignedChanged ? { assignedAt: values.agentId ? now : null } : {}),
         slaPolicyId: policy.id,
         ...(due ? { responseDueAt: due.responseDueAt, resolutionDueAt: due.resolutionDueAt } : {}),
         updatedBy: ctx.userId,
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .where(eq(tickets.id, ticketId))
       .returning();

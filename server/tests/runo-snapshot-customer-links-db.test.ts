@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
+import { TEST_DATABASE_URL, assertTestDatabase } from './test-db.js';
 import {
   runoCallFollowUps,
   runoCallLogs,
@@ -42,8 +43,10 @@ function writeSnapshot(dir: string, userId: number, runoUserId: string, date: st
 
 describe('Phase 9B matcher hardening and auditable manual customer linking (isolated test DB only)', () => {
   it('supports manual link/update/unlink with append-only audit, contact validation, internal classification, follow-up compatibility, and strict isolation', async () => {
-    const dbCheck = await pool.query(`SELECT current_database() AS db`);
-    expect(dbCheck.rows[0]?.db).toBe('helpdesk_runo_phase2_test');
+    const expectedDb = assertTestDatabase(TEST_DATABASE_URL);
+    const dbCheck = await pool.query(`SELECT current_database() AS db, current_user AS role`);
+    expect(dbCheck.rows[0]?.db).toBe(expectedDb.databaseName);
+    expect(dbCheck.rows[0]?.role).toBe(expectedDb.roleName);
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'runo-link-test-'));
     try {
