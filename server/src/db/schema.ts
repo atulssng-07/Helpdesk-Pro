@@ -628,6 +628,8 @@ export const tickets = pgTable(
     holdStartedAt: timestamp('hold_started_at', { withTimezone: true }),
     status: varchar('status', { length: 30 }).$type<TicketStatus>().notNull().default('New'),
     agentId: integer('agent_id').references(() => users.id, { onDelete: 'restrict' }),
+    /** Timestamp when the current agentId was assigned; null when unassigned or for historical records with unknown assignment time. */
+    assignedAt: timestamp('assigned_at', { withTimezone: true }),
     chargeType: varchar('charge_type', { length: 40 }).notNull(),
     serviceCharge: numeric('service_charge', { precision: 12, scale: 2, mode: 'number' }),
     visitNeeded: boolean('visit_needed').notNull().default(false),
@@ -686,6 +688,7 @@ export const tickets = pgTable(
     index('tickets_site_idx').on(t.siteId),
     index('tickets_status_idx').on(t.status),
     index('tickets_agent_idx').on(t.agentId),
+    index('tickets_assigned_at_idx').on(t.assignedAt),
     index('tickets_created_idx').on(t.createdAt),
     check('tickets_status_check', inList(t.status, TICKET_STATUSES)),
     check('tickets_coverage_check', inList(t.coverage, COVERAGES)),
@@ -2314,3 +2317,227 @@ export const errorLogDeletions = pgTable('error_log_deletions', {
   reason: text('reason').notNull().default(''),
   at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
 });
+
+// ---- Escalation Matrix (Phase 2 safe foundation) ---------------------------------
+
+export const ESCALATION_TRIGGERS = [
+  'ticket_unassigned',
+  'ticket_unacknowledged',
+  'first_response_sla_breached',
+  'resolution_sla_breached',
+  'scheduled_visit_missed',
+  'work_order_overdue',
+  'complaint_reopened',
+  'repeated_complaint',
+  'critical_complaint',
+  'manual',
+] as const;
+export type EscalationTrigger = (typeof ESCALATION_TRIGGERS)[number];
+
+export const ESCALATION_LEVELS = ['L0', 'L1', 'L2'] as const;
+export type EscalationLevel = (typeof ESCALATION_LEVELS)[number];
+
+export const ESCALATION_STATUSES = ['OPEN', 'ACKNOWLEDGED', 'IN_PROGRESS', 'RESOLVED', 'CANCELLED'] as const;
+export type EscalationStatus = (typeof ESCALATION_STATUSES)[number];
+
+export const ESCALATION_SOURCE_TYPES = ['ticket', 'service_call'] as const;
+export type EscalationSourceType = (typeof ESCALATION_SOURCE_TYPES)[number];
+
+export const ESCALATION_RECIPIENT_MODES = ['user', 'role', 'sla_policy_l1', 'sla_policy_l2', 'coordinator'] as const;
+export type EscalationRecipientMode = (typeof ESCALATION_RECIPIENT_MODES)[number];
+
+export const ESCALATION_CHANNELS = ['in_app', 'email'] as const;
+export type EscalationChannel = (typeof ESCALATION_CHANNELS)[number];
+
+export const ESCALATION_DELIVERY_STATUSES = ['PENDING', 'SENT', 'FAILED', 'SKIPPED'] as const;
+export type EscalationDeliveryStatus = (typeof ESCALATION_DELIVERY_STATUSES)[number];
+
+export const ESCALATION_RUN_STATUSES = ['RUNNING', 'COMPLETED', 'FAILED', 'SKIPPED_LOCKED'] as const;
+export type EscalationRunStatus = (typeof ESCALATION_RUN_STATUSES)[number];
+
+export const escalationRules = pgTable(
+  'escalation_rules',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    name: varchar('name', { length: 120 }).notNull(),
+    description: text('description').notNull().default(''),
+    isActive: boolean('is_active').notNull().default(false),
+    sourceType: varchar('source_type', { length: 20 }).$type<EscalationSourceType>().notNull().default('ticket'),
+    triggerType: varchar('trigger_type', { length: 40 }).$type<EscalationTrigger>().notNull(),
+    targetLevel: varchar('target_level', { length: 2 }).$type<EscalationLevel>().notNull().default('L2'),
+    directToManagement: boolean('direct_to_management').notNull().default(false),
+    priority: varchar('priority', { length: 2 }).$type<Priority | null>(),
+    customerId: bigint('customer_id', { mode: 'number' }).references(() => customers.id, { onDelete: 'restrict' }),
+    customerGroup: varchar('customer_group', { length: 140 }),
+    coverage: varchar('coverage', { length: 20 }).$type<Coverage | null>(),
+    categoryId: bigint('category_id', { mode: 'number' }).references(() => ticketCategories.id, { onDelete: 'restrict' }),
+    slaPolicyId: bigint('sla_policy_id', { mode: 'number' }).references(() => slaPolicies.id, { onDelete: 'restrict' }),
+    thresholdMinutes: integer('threshold_minutes').notNull().default(0),
+    useBusinessHours: boolean('use_business_hours').notNull().default(true),
+    includeSaturday: boolean('include_saturday').notNull().default(false),
+    reminderIntervalMinutes: integer('reminder_interval_minutes').notNull().default(60),
+    maxReminders: integer('max_reminders').notNull().default(0),
+    recipientMode: varchar('recipient_mode', { length: 20 }).$type<EscalationRecipientMode>().notNull().default('user'),
+    recipientUserId: integer('recipient_user_id').references(() => users.id, { onDelete: 'restrict' }),
+    recipientRoleId: integer('recipient_role_id').references(() => roles.id, { onDelete: 'restrict' }),
+    channels: jsonb('channels').$type<EscalationChannel[]>().notNull().default(['in_app']),
+    resolveCondition: jsonb('resolve_condition').$type<Record<string, unknown>>().notNull().default({ autoResolveOnTicketClose: false }),
+    includeExistingOpen: boolean('include_existing_open').notNull().default(false),
+    effectiveFrom: timestamp('effective_from', { withTimezone: true }),
+    activatedAt: timestamp('activated_at', { withTimezone: true }),
+    activatedBy: integer('activated_by').references(() => users.id, { onDelete: 'set null' }),
+    ...audit,
+  },
+  (t) => [
+    uniqueIndex('escalation_rules_name_unique').on(sql`lower(${t.name})`).where(sql`${t.deletedAt} is null`),
+    index('escalation_rules_active_trigger_idx').on(t.isActive, t.sourceType, t.triggerType),
+    index('escalation_rules_customer_idx').on(t.customerId),
+    index('escalation_rules_sla_idx').on(t.slaPolicyId),
+    check('escalation_rules_source_check', inList(t.sourceType, ESCALATION_SOURCE_TYPES)),
+    check('escalation_rules_trigger_check', inList(t.triggerType, ESCALATION_TRIGGERS)),
+    check('escalation_rules_level_check', sql`${t.targetLevel} in ('L1', 'L2')`),
+    check('escalation_rules_priority_check', sql`${t.priority} is null or ${t.priority} in ('P1', 'P2', 'P3', 'P4')`),
+    check('escalation_rules_coverage_check', sql`${t.coverage} is null or ${t.coverage} in ('Warranty', 'AMC', 'Chargeable')`),
+    check('escalation_rules_recipient_mode_check', inList(t.recipientMode, ESCALATION_RECIPIENT_MODES)),
+    check('escalation_rules_threshold_check', sql`${t.thresholdMinutes} >= 0`),
+    check('escalation_rules_reminder_interval_check', sql`${t.reminderIntervalMinutes} >= 0`),
+    check('escalation_rules_max_reminders_check', sql`${t.maxReminders} >= 0 and ${t.maxReminders} <= 50`),
+    check('escalation_rules_direct_level_check', sql`not ${t.directToManagement} or ${t.targetLevel} = 'L2'`),
+  ],
+);
+
+export const escalationRuleAudit = pgTable(
+  'escalation_rule_audit',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    ruleId: bigint('rule_id', { mode: 'number' }).notNull().references(() => escalationRules.id, { onDelete: 'restrict' }),
+    action: varchar('action', { length: 30 }).notNull(),
+    actorId: integer('actor_id').references(() => users.id, { onDelete: 'set null' }),
+    oldValues: jsonb('old_values').$type<Record<string, unknown> | null>(),
+    newValues: jsonb('new_values').$type<Record<string, unknown> | null>(),
+    remarks: varchar('remarks', { length: 500 }).notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('escalation_rule_audit_rule_idx').on(t.ruleId, t.createdAt)],
+);
+
+export const escalations = pgTable(
+  'escalations',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    escalationNo: varchar('escalation_no', { length: 24 }).notNull().unique(),
+    ruleId: bigint('rule_id', { mode: 'number' }).references(() => escalationRules.id, { onDelete: 'restrict' }),
+    sourceType: varchar('source_type', { length: 20 }).$type<EscalationSourceType>().notNull(),
+    ticketId: bigint('ticket_id', { mode: 'number' }).references(() => tickets.id, { onDelete: 'restrict' }),
+    serviceCallId: bigint('service_call_id', { mode: 'number' }).references(() => serviceCalls.id, { onDelete: 'restrict' }),
+    customerId: bigint('customer_id', { mode: 'number' }).notNull().references(() => customers.id, { onDelete: 'restrict' }),
+    assignedUserId: integer('assigned_user_id').references(() => users.id, { onDelete: 'set null' }),
+    coordinatorUserId: integer('coordinator_user_id').references(() => users.id, { onDelete: 'set null' }),
+    triggerType: varchar('trigger_type', { length: 40 }).$type<EscalationTrigger>().notNull(),
+    level: varchar('level', { length: 2 }).$type<EscalationLevel>().notNull(),
+    directManagement: boolean('direct_management').notNull().default(false),
+    status: varchar('status', { length: 20 }).$type<EscalationStatus>().notNull().default('OPEN'),
+    reason: text('reason').notNull(),
+    occurrenceKey: varchar('occurrence_key', { length: 240 }).notNull(),
+    slaDeadlineAt: timestamp('sla_deadline_at', { withTimezone: true }),
+    breachedAt: timestamp('breached_at', { withTimezone: true }).notNull().defaultNow(),
+    reminderCount: integer('reminder_count').notNull().default(0),
+    lastRemindedAt: timestamp('last_reminded_at', { withTimezone: true }),
+    nextReminderAt: timestamp('next_reminder_at', { withTimezone: true }),
+    acknowledgedBy: integer('acknowledged_by').references(() => users.id, { onDelete: 'set null' }),
+    acknowledgedAt: timestamp('acknowledged_at', { withTimezone: true }),
+    acknowledgementNote: text('acknowledgement_note').notNull().default(''),
+    resolvedBy: integer('resolved_by').references(() => users.id, { onDelete: 'set null' }),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    resolutionNote: text('resolution_note').notNull().default(''),
+    cancelledBy: integer('cancelled_by').references(() => users.id, { onDelete: 'set null' }),
+    cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
+    cancelReason: text('cancel_reason').notNull().default(''),
+    contextSnapshot: jsonb('context_snapshot').$type<Record<string, unknown>>().notNull().default({}),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    ...timestamps,
+  },
+  (t) => [
+    uniqueIndex('escalations_occurrence_key_unique').on(t.occurrenceKey),
+    index('escalations_status_level_idx').on(t.status, t.level, t.breachedAt),
+    index('escalations_ticket_idx').on(t.ticketId),
+    index('escalations_service_call_idx').on(t.serviceCallId),
+    index('escalations_customer_idx').on(t.customerId),
+    index('escalations_assigned_idx').on(t.assignedUserId),
+    index('escalations_reminder_idx').on(t.status, t.nextReminderAt),
+    check('escalations_source_check', inList(t.sourceType, ESCALATION_SOURCE_TYPES)),
+    check(
+      'escalations_exactly_one_source_check',
+      sql`(${t.sourceType} = 'ticket' and ${t.ticketId} is not null and ${t.serviceCallId} is null) or (${t.sourceType} = 'service_call' and ${t.serviceCallId} is not null and ${t.ticketId} is null)`,
+    ),
+    check('escalations_trigger_check', inList(t.triggerType, ESCALATION_TRIGGERS)),
+    check('escalations_level_check', inList(t.level, ESCALATION_LEVELS)),
+    check('escalations_status_check', inList(t.status, ESCALATION_STATUSES)),
+    check('escalations_reminder_count_check', sql`${t.reminderCount} >= 0`),
+    check('escalations_ack_consistency_check', sql`${t.status} <> 'ACKNOWLEDGED' or ${t.acknowledgedAt} is not null`),
+  ],
+);
+
+export const escalationActions = pgTable(
+  'escalation_actions',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    escalationId: bigint('escalation_id', { mode: 'number' }).notNull().references(() => escalations.id, { onDelete: 'restrict' }),
+    actionType: varchar('action_type', { length: 40 }).notNull(),
+    fromStatus: varchar('from_status', { length: 20 }),
+    toStatus: varchar('to_status', { length: 20 }),
+    actorId: integer('actor_id').references(() => users.id, { onDelete: 'set null' }),
+    note: text('note').notNull().default(''),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('escalation_actions_escalation_idx').on(t.escalationId, t.createdAt)],
+);
+
+export const escalationDeliveries = pgTable(
+  'escalation_deliveries',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    escalationId: bigint('escalation_id', { mode: 'number' }).notNull().references(() => escalations.id, { onDelete: 'restrict' }),
+    recipientUserId: integer('recipient_user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+    channel: varchar('channel', { length: 20 }).$type<EscalationChannel>().notNull(),
+    dedupeKey: varchar('dedupe_key', { length: 260 }).notNull(),
+    status: varchar('status', { length: 12 }).$type<EscalationDeliveryStatus>().notNull().default('PENDING'),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    nextRetryAt: timestamp('next_retry_at', { withTimezone: true }),
+    lastError: text('last_error').notNull().default(''),
+    sentAt: timestamp('sent_at', { withTimezone: true }),
+    payloadSnapshot: jsonb('payload_snapshot').$type<Record<string, unknown>>().notNull().default({}),
+    ...timestamps,
+  },
+  (t) => [
+    uniqueIndex('escalation_deliveries_dedupe_unique').on(t.dedupeKey),
+    index('escalation_deliveries_queue_idx').on(t.status, t.nextRetryAt),
+    index('escalation_deliveries_escalation_idx').on(t.escalationId),
+    check('escalation_deliveries_channel_check', inList(t.channel, ESCALATION_CHANNELS)),
+    check('escalation_deliveries_status_check', inList(t.status, ESCALATION_DELIVERY_STATUSES)),
+    check('escalation_deliveries_attempts_check', sql`${t.attempts} >= 0 and ${t.maxAttempts} >= 1`),
+  ],
+);
+
+export const escalationRuns = pgTable(
+  'escalation_runs',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    triggerSource: varchar('trigger_source', { length: 30 }).notNull().default('scheduler'),
+    status: varchar('status', { length: 20 }).$type<EscalationRunStatus>().notNull().default('RUNNING'),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }),
+    evaluatedCount: integer('evaluated_count').notNull().default(0),
+    openedCount: integer('opened_count').notNull().default(0),
+    remindedCount: integer('reminded_count').notNull().default(0),
+    resolvedCount: integer('resolved_count').notNull().default(0),
+    errorSummary: text('error_summary').notNull().default(''),
+  },
+  (t) => [
+    index('escalation_runs_started_idx').on(t.startedAt),
+    check('escalation_runs_status_check', inList(t.status, ESCALATION_RUN_STATUSES)),
+    check('escalation_runs_counts_check', sql`${t.evaluatedCount} >= 0 and ${t.openedCount} >= 0 and ${t.remindedCount} >= 0 and ${t.resolvedCount} >= 0`),
+  ],
+);

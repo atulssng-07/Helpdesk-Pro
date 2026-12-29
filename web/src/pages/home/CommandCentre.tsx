@@ -10,6 +10,7 @@ import { api, ApiError, CALL_STATUS_BADGE, formatDateTime, getMeta, todayIST, ty
 import { useAuth } from '../../App';
 import { BarList, Card } from '../Home';
 import { UnifiedOpsPanel } from './UnifiedOpsPanel';
+import { EscalationSummaryCard } from '../../components/EscalationBadgeCard';
 
 type Row = Record<string, unknown>;
 type Point = { label: string; start: string; logged: number; resolved: number };
@@ -205,6 +206,7 @@ export function CommandCentre({ picker }: { picker?: ReactNode }) {
       {!data && !error && <div className="skeleton"><div className="sk sk-block" /></div>}
       {data && c && (
         <>
+          <EscalationSummaryCard />
           {data.canTickets && (
             <div className="kpi-grid cc-kpis">
               <Card label="Total work orders" value={c.total} hint={`Logged ${shortDay(data.from)} – ${shortDay(data.to)}`} to={wo({ status: 'all', from: data.from, to: data.to })} />

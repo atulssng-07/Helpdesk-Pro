@@ -1,5 +1,6 @@
 /** One service call: overview, schedule and engineers, charges and approval, billing, files, timeline. */
 import { VerifyBadge } from '../performance/Performance';
+import { EscalationBadgeCard } from '../../components/EscalationBadgeCard';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import {
@@ -144,6 +145,8 @@ function CallDetailInner() {
       )}
 
       <ReportCard callId={c.id} status={c.status} />
+
+      <EscalationBadgeCard sourceType="service_call" sourceId={c.id} />
 
       {c.allowedMoves.length > 0 && (
         <div className="card move-bar">

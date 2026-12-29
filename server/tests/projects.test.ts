@@ -3,10 +3,18 @@ import { describe, expect, it, vi } from 'vitest';
 import { upsertProject } from '../src/erpnext/sync.js';
 import { db, loggedIn, makeContact, makeCustomer, makeUser, testApp, ZONE } from './helpers.js';
 
-// Deterministic working day (Monday 11:30 IST, >= PostgreSQL clock) and upcoming non-working day (Saturday).
-const WORKING_NOW = new Date('2026-12-28T06:00:00.000Z');
-const SCHEDULE_DATE = '2026-12-28';
-const NON_WORKING_DATE = '2027-01-02'; // Saturday
+// Deterministic working Monday on or after the real clock so PostgreSQL DEFAULT now()
+// never falls ahead of Node's faked Date in parseRange({ range: 'all' }).
+function upcomingMonday(base = new Date()): Date {
+  const d = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), 6, 0, 0));
+  const dow = d.getUTCDay(); // 0 = Sun, 1 = Mon, ...
+  const add = dow === 1 ? 0 : (8 - dow) % 7;
+  d.setUTCDate(d.getUTCDate() + add);
+  return d;
+}
+const WORKING_NOW = upcomingMonday();
+const SCHEDULE_DATE = WORKING_NOW.toISOString().slice(0, 10);
+const NON_WORKING_DATE = new Date(WORKING_NOW.getTime() + 5 * 86_400_000).toISOString().slice(0, 10); // Saturday
 
 async function setup() {
   const { app, erp } = testApp();

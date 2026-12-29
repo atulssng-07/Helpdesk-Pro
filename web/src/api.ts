@@ -71,6 +71,8 @@ export function reportClientError(e: { kind: 'exception' | 'render' | 'network' 
 export type Doctype =
   | 'Call Management'
   | 'Attendance'
+  | 'Escalation'
+  | 'Escalation Rule'
   | 'Customer Feedback'
   | 'Project'
   | 'Ticket' | 'Attachment' | 'Customer' | 'Contact' | 'Site' | 'Zone' | 'Asset' | 'AMC Contract'

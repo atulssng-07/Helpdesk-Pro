@@ -77,6 +77,15 @@ const GROUPS: Group[] = [
       { to: '/travel', label: 'Travel', icon: Car, show: (u) => read(u, 'Travel Allowance') },
     ],
   },
+  {
+    title: 'Escalations',
+    items: [
+      { to: '/escalations', label: 'Escalation Dashboard', icon: BarChart3, show: (u) => u.isAdmin || !!u.perms.Escalation?.report, end: true },
+      { to: '/escalations/active', label: 'Active Escalations', icon: ClipboardList, show: (u) => u.isAdmin || !!u.perms.Escalation?.read },
+      { to: '/escalations/history', label: 'Escalation History', icon: FileCheck2, show: (u) => u.isAdmin || !!u.perms.Escalation?.read },
+      { to: '/escalations/monitoring', label: 'Escalation Monitor', icon: Settings, show: (u) => u.isAdmin || u.perms['Escalation Rule']?.settings === 'all' },
+    ],
+  },
 ];
 
 export function canSeeSettingsLink(u: User, l: { doc?: keyof User['perms']; action?: keyof NonNullable<User['perms'][keyof User['perms']]>; adminOnly?: boolean }) {

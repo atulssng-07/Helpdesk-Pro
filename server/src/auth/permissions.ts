@@ -111,6 +111,16 @@ export const DOCTYPES = {
   Skill: { actions: ['read', 'create', 'write'], owner: false, note: '' },
   'Ticket Category': { actions: ['read', 'create', 'write'], owner: false, note: '' },
   'SLA Policy': { actions: ['read', 'create', 'write'], owner: false, note: '' },
+  Escalation: {
+    actions: ['read', 'create', 'write', 'approve', 'close', 'cancel', 'report', 'export'],
+    owner: true,
+    note: 'Direct management escalations. Own = assigned engineer, coordinator, or creator. Create = manual escalation. Write = add instructions / start work. Approve = management acknowledgement. Close = resolve escalation. Report = Director dashboard.',
+  },
+  'Escalation Rule': {
+    actions: ['read', 'create', 'write', 'settings'],
+    owner: false,
+    note: 'Escalation Matrix configuration rules. Settings = activate or deactivate rules and engine policy.',
+  },
   Holiday: { actions: ['read', 'create', 'write', 'delete', 'sync'], owner: false, note: 'Business hours and holidays. Sync reads the ERPNext Holiday List.' },
   'Sync Log': { actions: ['read', 'sync'], owner: false, note: 'ERPNext sync runs and failures. Sync = run a sync now or retry a failed run. Readers get an alert when a sync starts failing.' },
   'Dropdown Option': { actions: ['read', 'write'], owner: false, note: 'Setup → Dropdown Options: add, rename, hide, delete and order the values of drop-down lists. Keep it for Admin only.' },
@@ -126,7 +136,8 @@ export const MODULE_OF: Record<Doctype, string> = {
   Ticket: 'Service', 'Service Call': 'Service', 'Serial Number': 'Service', 'Service Report': 'Service', 'Customer Feedback': 'Service', Project: 'Service', Attachment: 'Service', Communication: 'Service', 'Rate Card': 'Service',
   Customer: 'Customers', Contact: 'Customers', Site: 'Customers', Asset: 'Customers', 'AMC Contract': 'Customers',
   Engineer: 'Field', 'Engineer Performance': 'Field', 'Live Location': 'Field', Attendance: 'Field', 'Travel Allowance': 'Field', Skill: 'Field',
-  Zone: 'Setup', 'Ticket Category': 'Setup', 'SLA Policy': 'Setup', Holiday: 'Setup', 'Dropdown Option': 'Setup', 'Sync Log': 'Setup',
+  Zone: 'Setup', 'Ticket Category': 'Setup', 'SLA Policy': 'Setup', 'Escalation Rule': 'Setup', Holiday: 'Setup', 'Dropdown Option': 'Setup', 'Sync Log': 'Setup',
+  Escalation: 'Service',
   User: 'Administration', Role: 'Administration',
 };
 
