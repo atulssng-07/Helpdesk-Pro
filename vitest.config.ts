@@ -5,6 +5,9 @@ const UNIT_TESTS = [
   'server/tests/runo-live-transport.test.ts',
   'server/tests/graph.test.ts',
   'server/tests/sla-clock.test.ts',
+  'server/tests/escalation-unit.test.ts',
+  'server/tests/escalation-engine-unit.test.ts',
+  'server/tests/escalation-phase4-unit.test.ts',
 ];
 
 // Pure unit tests run without PostgreSQL setup/resetDb; DB tests run serially

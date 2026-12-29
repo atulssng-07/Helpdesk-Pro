@@ -180,4 +180,46 @@ describe('Error Management', () => {
     expect(al.items.length).toBeGreaterThan(0);
     expect((await engineer.get('/api/error-logs/alerts').expect(200)).body.items).toEqual([]);
   });
+
+  it('truncates long error fields strictly within varchar limits and persists repeated >300-char Integration 502 errors', async () => {
+    clearErrorSettingsCache();
+    testApp();
+    // Direct boundary check for sanitize() (previously returned max + 1 due to trailing ellipsis)
+    expect(sanitize('x'.repeat(400), 300)).toHaveLength(300);
+    expect(sanitize('x'.repeat(250), 200)).toHaveLength(200);
+    expect(sanitize('x'.repeat(150), 120)).toHaveLength(120);
+    expect(sanitize('x'.repeat(90), 60)).toHaveLength(60);
+    expect(sanitize('x'.repeat(300), 300)).toHaveLength(300);
+
+    registerSecrets({ lystloc: { apiKey: 'LY-SUPER-SECRET-999' } });
+    const longTitle = `Lystloc refused live tracking with api_key=LY-SUPER-SECRET-999: ${'emp_id blank -> Invalid Input; '.repeat(14)}`;
+    expect(longTitle.length).toBeGreaterThan(350);
+
+    for (let i = 0; i < 2; i++) {
+      captureError({
+        title: longTitle,
+        message: longTitle,
+        category: 'Integration',
+        source: 'API',
+        module: 'Live Location',
+        operation: 'POST /api/lystloc/live/refresh',
+        httpStatus: 502,
+      });
+    }
+    await flushErrors();
+
+    const rows = (await db.execute<{ title: string; message: string; category: string; severity: string; module: string; occurrences: number }>(
+      sql`select title, message, category, severity, module, occurrences from error_logs where operation = 'POST /api/lystloc/live/refresh'`,
+    )).rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.title.length).toBeLessThanOrEqual(300);
+    expect(rows[0]!.title).not.toContain('LY-SUPER-SECRET-999');
+    expect(rows[0]!.message).not.toContain('LY-SUPER-SECRET-999');
+    expect(rows[0]!).toMatchObject({
+      category: 'Integration',
+      severity: 'High',
+      module: 'Live Location',
+      occurrences: 2,
+    });
+  });
 });

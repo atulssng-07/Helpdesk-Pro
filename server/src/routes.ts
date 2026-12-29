@@ -41,6 +41,27 @@ import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { appSettings, engineers, roles, selectOptions, userRoles, users } from './db/schema.js';
 import { AMC_CONTRACT_TYPES, ASSET_CATEGORIES, ASSET_STATUSES, CUSTOMER_STATUSES, ENGINEER_STATUSES, PRIORITIES, SITE_STATUSES } from './db/schema.js';
 import { syncHolidays } from './sla/holiday-sync.js';
+import {
+  createEscalationRule,
+  getEscalationRule,
+  listEscalationRuleAudit,
+  listEscalationRules,
+  updateEscalationRule,
+} from './escalations/rules.service.js';
+import {
+  acknowledgeEscalation,
+  addEscalationInstruction,
+  assignEscalation,
+  cancelEscalation,
+  createManualEscalation,
+  escalationDashboard,
+  getVisibleEscalation,
+  listEscalationActions,
+  listEscalations,
+  resolveEscalation,
+} from './escalations/escalations.service.js';
+import { evaluateEscalations } from './escalations/engine.service.js';
+import { escalationOperationalStatus, listEscalationDeliveries } from './escalations/notifications.service.js';
 import { loadMultiDateSnapshots } from './runo/snapshots.js';
 import { createSnapshotFollowUp, listSnapshotFollowUps, updateSnapshotFollowUp } from './runo/snapshot-follow-ups.js';
 import {
@@ -377,6 +398,15 @@ export function apiRoutes(
     [/^\/skills/, 'Skill', { GET: 'read', ...W }],
     [/^\/ticket-categories/, 'Ticket Category', { GET: 'read', ...W }],
     [/^\/(sla-policies|sla\/)/, 'SLA Policy', { GET: 'read', ...W }],
+    [/^\/escalation-rules/, 'Escalation Rule', { GET: 'read', POST: 'create', PUT: 'write' }],
+    [/^\/escalations\/dashboard$/, 'Escalation', { GET: 'report' }],
+    [/^\/escalations\/evaluate\/preview$/, 'Escalation Rule', { POST: 'read' }],
+    [/^\/escalations\/manual$/, 'Escalation', { POST: 'create' }],
+    [/^\/escalations\/\d+\/acknowledge$/, 'Escalation', { POST: 'approve' }],
+    [/^\/escalations\/\d+\/(instructions|assign)$/, 'Escalation', { POST: 'write' }],
+    [/^\/escalations\/\d+\/resolve$/, 'Escalation', { POST: 'close' }],
+    [/^\/escalations\/\d+\/cancel$/, 'Escalation', { POST: 'cancel' }],
+    [/^\/escalations/, 'Escalation', { GET: 'read' }],
     [/^\/(business-hours|holidays)/, 'Holiday', { GET: 'read', ...W, PUT: 'write' }],
     [/^\/tickets\/(find-customer|coverage)$/, 'Ticket', { GET: 'create', POST: 'create' }],
     [/^\/tickets\/history$/, 'Ticket', { GET: 'read' }],
@@ -1381,6 +1411,107 @@ export function apiRoutes(
 
   api.post('/holidays/sync-erpnext', async (req, res) => {
     res.json(await syncHolidays(db, config.erpnext, erpnextFetch, erpnextSleep, { trigger: 'manual', by: req.user!.id }));
+  });
+
+  // Escalation Matrix rules (Phase 2 safe foundation: rules stay inactive, activation blocked)
+  api.get('/escalation-rules', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(
+      await listEscalationRules(db, {
+        triggerType: typeof req.query.triggerType === 'string' ? req.query.triggerType : undefined,
+        sourceType: typeof req.query.sourceType === 'string' ? req.query.sourceType : undefined,
+        isActive: req.query.isActive === 'true' ? true : req.query.isActive === 'false' ? false : undefined,
+      }),
+    );
+  });
+  api.get('/escalation-rules/:ruleId', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getEscalationRule(db, id(req, 'ruleId', 'Escalation rule')));
+  });
+  api.post('/escalation-rules', async (req, res) => {
+    res.status(201).json(await createEscalationRule(db, req.body, req.user!.id));
+  });
+  api.put('/escalation-rules/:ruleId', async (req, res) => {
+    res.json(await updateEscalationRule(db, id(req, 'ruleId', 'Escalation rule'), req.body, req.user!.id));
+  });
+  api.get('/escalation-rules/:ruleId/audit', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await listEscalationRuleAudit(db, id(req, 'ruleId', 'Escalation rule')));
+  });
+
+  // Escalation Matrix lifecycle, manual escalation, and read-only dry-run preview (Phase 3)
+  api.get('/escalations', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await listEscalations(db, req.query as Record<string, unknown>, viewer(req)));
+  });
+  api.get('/escalations/dashboard', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await escalationDashboard(db, req.query as Record<string, unknown>, viewer(req), config.timezone));
+  });
+  api.get('/escalations/operations/status', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const canOps = req.access!.isAdmin || level(req.access!, 'Escalation Rule', 'settings') === 'all';
+    if (!canOps) {
+      throw new HttpError(403, 'Not permitted: Escalation operational status requires Admin or Escalation Rule settings access.');
+    }
+    res.json(await escalationOperationalStatus(db));
+  });
+  api.get('/escalations/:escalationId/deliveries', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const escId = id(req, 'escalationId', 'Escalation');
+    await getVisibleEscalation(db, escId, viewer(req));
+    res.json(await listEscalationDeliveries(db, escId));
+  });
+  api.post('/escalations/evaluate/preview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    // Dry-run exposes cross-customer candidate metadata & counts; restrict strictly to Admin or full Escalation Rule + Escalation read scope.
+    const canPreviewAll =
+      req.access!.isAdmin ||
+      (level(req.access!, 'Escalation Rule', 'settings') === 'all' && level(req.access!, 'Escalation', 'read') === 'all');
+    if (!canPreviewAll) {
+      throw new HttpError(403, 'Not permitted: full Escalation preview requires Admin or Escalation Rule settings + Escalation read (all) access.');
+    }
+    const ruleIds = Array.isArray(req.body?.ruleIds)
+      ? req.body.ruleIds.map(Number).filter((n: number) => Number.isInteger(n) && n > 0)
+      : undefined;
+    res.json(
+      await evaluateEscalations(db, {
+        dryRun: true,
+        engineEnabled: config.escalation.engineEnabled,
+        timezone: config.timezone,
+        batchSize: Number(req.body?.batchSize) || 100,
+        ruleIds,
+        triggerSource: 'preview_api',
+      }),
+    );
+  });
+  api.post('/escalations/manual', async (req, res) => {
+    const headerKey = req.get('Idempotency-Key')?.trim();
+    const body = headerKey && !req.body?.idempotencyKey ? { ...req.body, idempotencyKey: headerKey } : req.body;
+    res.status(201).json(await createManualEscalation(db, body, viewer(req), today()));
+  });
+  api.get('/escalations/:escalationId', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getVisibleEscalation(db, id(req, 'escalationId', 'Escalation'), viewer(req)));
+  });
+  api.get('/escalations/:escalationId/actions', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await listEscalationActions(db, id(req, 'escalationId', 'Escalation'), viewer(req)));
+  });
+  api.post('/escalations/:escalationId/acknowledge', async (req, res) => {
+    res.json(await acknowledgeEscalation(db, id(req, 'escalationId', 'Escalation'), req.body, viewer(req)));
+  });
+  api.post('/escalations/:escalationId/instructions', async (req, res) => {
+    res.json(await addEscalationInstruction(db, id(req, 'escalationId', 'Escalation'), req.body, viewer(req)));
+  });
+  api.post('/escalations/:escalationId/assign', async (req, res) => {
+    res.json(await assignEscalation(db, id(req, 'escalationId', 'Escalation'), req.body, viewer(req)));
+  });
+  api.post('/escalations/:escalationId/resolve', async (req, res) => {
+    res.json(await resolveEscalation(db, id(req, 'escalationId', 'Escalation'), req.body, viewer(req)));
+  });
+  api.post('/escalations/:escalationId/cancel', async (req, res) => {
+    res.json(await cancelEscalation(db, id(req, 'escalationId', 'Escalation'), req.body, viewer(req)));
   });
 
   // 1.9 Ticket (+ 1.11 timeline)

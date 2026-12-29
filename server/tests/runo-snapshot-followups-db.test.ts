@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
+import { TEST_DATABASE_URL, assertTestDatabase } from './test-db.js';
 import { runoCallFollowUps, runoCallLogs, runoSnapshotFollowUps, runoUserMappings } from '../src/db/schema.js';
 import { computeSnapshotFingerprint } from '../src/runo/snapshots.js';
 import {
@@ -33,8 +34,10 @@ function writeSnapshot(dir: string, userId: number, runoUserId: string, date: st
 
 describe('Phase 9A snapshot follow-ups (isolated test DB only)', () => {
   it('supports create, concurrent duplicate prevention, status transitions, revocation, reassignment, cross-employee denial, customer-match stability, and identity-conflict rejection with zero call-log writes', async () => {
-    const dbCheck = await pool.query(`SELECT current_database() AS db`);
-    expect(dbCheck.rows[0]?.db).toBe('helpdesk_runo_phase2_test');
+    const expectedDb = assertTestDatabase(TEST_DATABASE_URL);
+    const dbCheck = await pool.query(`SELECT current_database() AS db, current_user AS role`);
+    expect(dbCheck.rows[0]?.db).toBe(expectedDb.databaseName);
+    expect(dbCheck.rows[0]?.role).toBe(expectedDb.roleName);
 
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'runo-fu-test-'));
     try {

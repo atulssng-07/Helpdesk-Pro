@@ -10,6 +10,7 @@ import { getPerfSettings } from './performance/settings.js';
 import { refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
 import { appSettings } from './db/schema.js';
 import { runWoSync, setWoSyncKick } from './erpnext/wo-sync.js';
+import { startEscalationScheduler, stopEscalationScheduler } from './escalations/scheduler.js';
 import { scheduledDnImport } from './erpnext/dn-assets.js';
 
 const config = loadConfig();
@@ -82,9 +83,12 @@ if (config.env !== 'test') {
   setInterval(() => void scheduledDnImport({ db, erp: config.erpnext }).catch((e) => (console.error('[dn-assets]', e), jobFailed('ERPNext Delivery Note → Asset import', 'Assets', e))), 30 * 60_000).unref();
   setTimeout(cleanup, 60_000).unref();
   setInterval(cleanup, 24 * 60 * 60_000).unref();
+  // Escalation Matrix scheduler (no-op unless ESCALATION_ENGINE_ENABLED and ESCALATION_SCHEDULER_ENABLED are true)
+  startEscalationScheduler(db, pool, config);
 }
 
 const shutdown = () => {
+  stopEscalationScheduler();
   server.close(() => void pool.end().then(() => process.exit(0)));
 };
 process.on('SIGTERM', shutdown);

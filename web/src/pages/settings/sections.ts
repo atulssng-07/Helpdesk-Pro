@@ -18,6 +18,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     links: [
       { to: '/ticket-categories', label: 'Work Order Categories', hint: 'Categories, sub-categories, default priority and skill', doc: 'Ticket Category' },
       { to: '/sla', label: 'SLA Policies', hint: 'Response and resolution times, business hours, holidays', doc: 'SLA Policy' },
+      { to: '/settings/escalations', label: 'Escalation Matrix Settings', hint: 'Configure draft escalation rules, triggers, direct L2, reminders', doc: 'Escalation Rule' },
       { to: '/settings/projects', label: 'Projects (ERPNext)', hint: 'Project required on work orders, other-customer projects', adminOnly: true },
       { to: '/settings/feedback', label: 'Customer Feedback', hint: 'Google Review link, link validity, automatic links', doc: 'Customer Feedback', action: 'settings' },
       { to: '/settings/report-photos', label: 'Service Report Photos', hint: 'Which photo categories engineers must add', adminOnly: true },

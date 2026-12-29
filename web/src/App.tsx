@@ -84,6 +84,11 @@ const HistorySettings = lazy(() => import('./pages/settings/HistorySettings').th
 const GuideSettings = lazy(() => import('./pages/settings/GuideSettings').then((m) => ({ default: m.GuideSettings })));
 const ReportPhotoSettings = lazy(() => import('./pages/settings/ReportPhotoSettings').then((m) => ({ default: m.ReportPhotoSettings })));
 const RecommendationSettings = lazy(() => import('./pages/settings/RecommendationSettings').then((m) => ({ default: m.RecommendationSettings })));
+const EscalationDashboard = lazy(() => import('./pages/escalations/EscalationDashboard').then((m) => ({ default: m.EscalationDashboard })));
+const EscalationList = lazy(() => import('./pages/escalations/EscalationList').then((m) => ({ default: m.EscalationList })));
+const EscalationDetail = lazy(() => import('./pages/escalations/EscalationDetail').then((m) => ({ default: m.EscalationDetail })));
+const EscalationSettings = lazy(() => import('./pages/escalations/EscalationSettings').then((m) => ({ default: m.EscalationSettings })));
+const EscalationMonitoring = lazy(() => import('./pages/escalations/EscalationMonitoring').then((m) => ({ default: m.EscalationMonitoring })));
 const SiteList = lazy(() => import('./pages/SiteList').then((m) => ({ default: m.SiteList })));
 
 // ---- Logged-in user ------------------------------------------------------
@@ -307,6 +312,12 @@ export function App() {
           <Route path="/sla/new" element={page(<SlaPolicyForm />)} />
           <Route path="/sla/:policyId/edit" element={page(<SlaPolicyForm />)} />
           <Route path="/sla/calendar" element={page(<SlaCalendar />)} />
+          <Route path="/escalations" element={page(<EscalationDashboard />)} />
+          <Route path="/escalations/active" element={page(<EscalationList mode="active" />)} />
+          <Route path="/escalations/history" element={page(<EscalationList mode="history" />)} />
+          <Route path="/escalations/monitoring" element={page(<EscalationMonitoring />)} />
+          <Route path="/escalations/:escalationId" element={page(<EscalationDetail />)} />
+          <Route path="/settings/escalations" element={page(<EscalationSettings />)} />
           <Route path="/ticket-categories" element={page(<TicketCategoryList />)} />
           <Route path="/ticket-categories/new" element={page(<TicketCategoryForm />)} />
           <Route path="/ticket-categories/:categoryId/edit" element={page(<TicketCategoryForm />)} />
