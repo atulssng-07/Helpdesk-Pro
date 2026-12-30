@@ -34,6 +34,11 @@ export type EngineerListQuery = {
   status?: string;
   skillId?: number;
   canLead?: 'yes' | 'no';
+  designation?: string;
+  department?: string;
+  active?: 'active' | 'inactive';
+  source?: 'ERPNext' | 'Manual';
+  needsDetails?: 'yes';
   page: number;
   pageSize: number;
 };
@@ -50,12 +55,20 @@ export async function listEngineers(db: Db, query: EngineerListQuery) {
         ilike(engineers.lystlocEmployeeId, p),
         ilike(engineers.mobile, p),
         ilike(engineers.designation, p),
+        ilike(engineers.department, p),
+        ilike(engineers.officialEmail, p),
       )!,
     );
   }
   if (query.zoneId) conditions.push(eq(engineers.baseZoneId, query.zoneId));
   if (query.status) conditions.push(eq(engineers.status, query.status));
   if (query.canLead) conditions.push(eq(engineers.canLead, query.canLead === 'yes'));
+  if (query.designation) conditions.push(eq(engineers.designation, query.designation));
+  if (query.department) conditions.push(eq(engineers.department, query.department));
+  if (query.active === 'active') conditions.push(eq(engineers.status, 'Active'));
+  if (query.active === 'inactive') conditions.push(ne(engineers.status, 'Active'));
+  if (query.source) conditions.push(eq(engineers.source, query.source));
+  if (query.needsDetails) conditions.push(eq(engineers.detailsPending, true));
   if (query.skillId) {
     conditions.push(
       sql`exists (select 1 from engineer_skills es where es.engineer_id = "engineers"."id" and es.skill_id = ${query.skillId})`,
@@ -76,6 +89,12 @@ export async function listEngineers(db: Db, query: EngineerListQuery) {
       canLead: engineers.canLead,
       maxJobsPerDay: engineers.maxJobsPerDay,
       status: engineers.status,
+      department: engineers.department,
+      officialEmail: engineers.officialEmail,
+      source: engineers.source,
+      detailsPending: engineers.detailsPending,
+      erpSyncStatus: engineers.erpSyncStatus,
+      userId: engineers.userId,
       skills: sql<string[]>`coalesce((select array_agg(s.name || ' (' || (array['Beginner','Intermediate','Advanced','Expert'])[es.level] || ')' order by es.level desc, s.name)
         from engineer_skills es join skills s on s.id = es.skill_id where es.engineer_id = "engineers"."id"), '{}')`,
     })
@@ -87,6 +106,13 @@ export async function listEngineers(db: Db, query: EngineerListQuery) {
     .offset((query.page - 1) * query.pageSize);
 
   return { items, page: query.page, pageSize: query.pageSize, total, pages: Math.max(1, Math.ceil(total / query.pageSize)) };
+}
+
+/** Designations and departments in use (Engineer list filters). */
+export async function engineerFacets(db: Db) {
+  const rows = await db.execute<{ kind: string; v: string }>(sql`select 'designation' as kind, designation as v from engineers where deleted_at is null and designation <> '' group by 2
+    union all select 'department', department from engineers where deleted_at is null and department <> '' group by 2 order by 1, 2`);
+  return { designations: rows.rows.filter((r) => r.kind === 'designation').map((r) => r.v), departments: rows.rows.filter((r) => r.kind === 'department').map((r) => r.v) };
 }
 
 export async function getEngineer(db: Db, id: number): Promise<Engineer> {
@@ -165,10 +191,12 @@ async function validate(db: Db, raw: unknown, current?: Engineer) {
   const fields: Record<string, string> = {};
   const ownId = current?.id;
 
-  const engineerName = i.engineerName.trim().replace(/\s+/g, ' ');
-  const erpnextEmployeeId = i.erpnextEmployeeId.trim();
+  // Synced from ERPNext: name, Employee ID and designation stay as ERPNext has them
+  const fromErp = current?.source === 'ERPNext';
+  const engineerName = fromErp ? current!.engineerName : i.engineerName.trim().replace(/\s+/g, ' ');
+  const erpnextEmployeeId = fromErp ? current!.erpnextEmployeeId : i.erpnextEmployeeId.trim();
   const lystlocEmployeeId = i.lystlocEmployeeId.trim();
-  const designation = i.designation.trim();
+  const designation = fromErp ? current!.designation : i.designation.trim();
   const mobile = normalizePhone(i.mobile);
   const whatsapp = normalizePhone(i.whatsapp);
 
@@ -286,6 +314,9 @@ async function validate(db: Db, raw: unknown, current?: Engineer) {
       userId,
       status: i.status,
       ...base,
+      // Saved here with a mobile and a zone: the "needs details" flag is cleared
+      detailsPending: false,
+      ...(fromErp && i.status === 'Active' && current!.status !== 'Active' ? { deactivatedBySync: false } : {}),
     },
     rows,
   };

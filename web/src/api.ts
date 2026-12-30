@@ -408,12 +408,33 @@ export type EngineerRow = {
   maxJobsPerDay: number;
   status: EngineerStatus;
   skills: string[];
+  department: string;
+  officialEmail: string;
+  source: string;
+  detailsPending: boolean;
+  erpSyncStatus: string;
+  userId: number | null;
+  calls: { assigned: number; open: number; inProgress: number; completed: number; closed: number; lastActive: string | null } | null;
 };
 
-export type EngineerList = { items: EngineerRow[]; page: number; pageSize: number; total: number; pages: number };
+export type EngineerList = { items: EngineerRow[]; page: number; pageSize: number; total: number; pages: number; facets?: { designations: string[]; departments: string[] } };
 
 export type Engineer = {
   id: number;
+  source: string;
+  department: string;
+  company: string;
+  officialEmail: string;
+  employmentStatus: string;
+  dateOfJoining: string | null;
+  branch: string;
+  reportsTo: string;
+  reportsToName: string;
+  erpUserId: string;
+  imageUrl: string;
+  erpSyncedAt: string | null;
+  erpSyncStatus: string;
+  detailsPending: boolean;
   engineerName: string;
   erpnextEmployeeId: string;
   lystlocEmployeeId: string;

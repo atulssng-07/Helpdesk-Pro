@@ -135,7 +135,7 @@ import {
   leaveCall, rescheduleHistory } from './calls/calls.service.js';
 import { listMine, markRead, myDevices, pushPublicKey, subscribe, unsubscribe, notify } from './notifications/notifications.service.js';
 import { createCategory, getCategory, listCategories, updateCategory } from './ticket-categories/ticket-categories.service.js';
-import { createEngineer, getEngineerDetail, listEngineers, removeEngineer, updateEngineer, userOptions } from './engineers/engineers.service.js';
+import { createEngineer, engineerFacets, getEngineerDetail, listEngineers, removeEngineer, updateEngineer, userOptions } from './engineers/engineers.service.js';
 import { createSkill, listSkills, updateSkill } from './engineers/skills.service.js';
 import { assetsOfSite, createAsset, getAssetDetail, listAssets, removeAsset, todayIn, updateAsset } from './assets/assets.service.js';
 import {
@@ -163,6 +163,9 @@ import { listSyncLogs, syncSummary } from './erpnext/sync-log.js';
 import { retrySync, runSync } from './erpnext/sync-runner.js';
 import { dnLog, dnStatus, importOne as dnImportOne, preview as dnPreview, saveDnSettings, startImport as dnStartImport, testDn } from './erpnext/dn-assets.js';
 import * as errs from './errors/error-logs.service.js';
+import * as emp from './erpnext/employee-sync.js';
+import * as assignSync from './erpnext/assign-sync.js';
+import { engineer360, engineerCounts, engineerHistory, engineerHistoryCsv, engineerTimeline } from './engineers/engineer360.js';
 import { getWoSettings, initialConfirm, initialPreview, initialPreviewCsv, inspectErpnext, retryFailed, retryTicket, reviewConflict, runWoSync, saveWoSettings, testOne, ticketSyncInfo, woHealth, woLog } from './erpnext/wo-sync.js';
 import { activeOptions, addOption, allOptions, deleteOption, listOptionSetup, reorderOptions, updateOption } from './options/options.service.js';
 import { HttpError, invalid, notFound } from './lib/errors.js';
@@ -217,6 +220,13 @@ const engineerListSchema = z.object({
   status: z.string().max(60).optional().or(z.literal('').transform(() => undefined)),
   skillId: optionalId,
   canLead: z.enum(['yes', 'no']).optional().or(z.literal('').transform(() => undefined)),
+  designation: z.string().max(140).optional().or(z.literal('').transform(() => undefined)),
+  department: z.string().max(140).optional().or(z.literal('').transform(() => undefined)),
+  active: z.enum(['active', 'inactive']).optional().or(z.literal('').transform(() => undefined)),
+  source: z.enum(['ERPNext', 'Manual']).optional().or(z.literal('').transform(() => undefined)),
+  needsDetails: z.enum(['yes']).optional().or(z.literal('').transform(() => undefined)),
+  from: z.string().max(10).optional(),
+  to: z.string().max(10).optional(),
   page: z.coerce.number().int().min(1).max(100_000).default(1),
 });
 
@@ -1303,7 +1313,46 @@ export function apiRoutes(
   api.get('/engineers', async (req, res) => {
     const parsed = engineerListSchema.safeParse(req.query);
     if (!parsed.success) throw badQuery(parsed.error);
-    res.json(await listEngineers(db, { ...parsed.data, pageSize: 25 }));
+    const list = await listEngineers(db, { ...parsed.data, pageSize: 25 });
+    // Call counts (Work Orders "Assigned to" the engineer's login), for the chosen period
+    const counts = await engineerCounts(db, list.items.map((x) => x.id), { from: parsed.data.from, to: parsed.data.to }, config.timezone);
+    res.json({ ...list, items: list.items.map((x) => ({ ...x, calls: counts.get(x.id) ?? null })), facets: await engineerFacets(db) });
+  });
+
+  // ---- Engineer 360° (call statistics from the actual Work Orders) ----
+  const e360Check = (req: Request, engineerId: number) => {
+    if (req.access!.isAdmin) return;
+    if (!can(req.access!, 'Engineer', 'report')) throw new HttpError(403, 'Not permitted to view engineer dashboards.');
+    // People who see only their own Work Orders see only their own dashboard
+    if (level(req.access!, 'Ticket', 'read') === 'own') {
+      return db.execute<{ id: number }>(sql`select id from engineers where id = ${engineerId} and user_id = ${req.user!.id} and deleted_at is null`).then((r) => {
+        if (!r.rows.length) throw new HttpError(403, 'You can open only your own engineer dashboard.');
+      });
+    }
+  };
+  api.get('/engineers/:engineerId/360', async (req, res) => {
+    const eid = id(req, 'engineerId', 'Engineer');
+    await e360Check(req, eid);
+    res.json(await engineer360(db, eid, req.query, config.timezone));
+  });
+  api.get('/engineers/:engineerId/calls', async (req, res) => {
+    const eid = id(req, 'engineerId', 'Engineer');
+    await e360Check(req, eid);
+    res.json(await engineerHistory(db, eid, req.query, config.timezone));
+  });
+  api.get('/engineers/:engineerId/calls.csv', async (req, res) => {
+    const eid = id(req, 'engineerId', 'Engineer');
+    await e360Check(req, eid);
+    if (!req.access!.isAdmin && !can(req.access!, 'Ticket', 'export')) throw new HttpError(403, 'Not permitted to export Work Orders.');
+    const out = await engineerHistoryCsv(db, eid, req.query, config.timezone);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${out.name}"`);
+    res.send(out.csv);
+  });
+  api.get('/engineers/:engineerId/timeline', async (req, res) => {
+    const eid = id(req, 'engineerId', 'Engineer');
+    await e360Check(req, eid);
+    res.json(await engineerTimeline(db, eid, req.query, config.timezone));
   });
 
   api.get('/engineers/:engineerId', async (req, res) => {
@@ -1676,6 +1725,57 @@ export function apiRoutes(
   api.get('/asset-import/log', async (req, res) => {
     dnAdmin(req);
     res.json(await dnLog(db, { action: req.query.action ? String(req.query.action) : undefined, q: req.query.q ? String(req.query.q) : undefined, page: Number(req.query.page) || 1 }));
+  });
+
+  // ---- ERPNext Employee → Engineer sync and ERPNext → HelpDesk assignment (Admin) ----
+  const empDeps = () => ({ db, erp: config.erpnext, fetchFn: erpnextFetch, sleep: erpnextSleep });
+  const empAdmin = (req: Request) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Only an Admin can run the ERPNext Employee sync.');
+  };
+  api.get('/erp-employee-sync', async (req, res) => {
+    empAdmin(req);
+    res.json({ ...(await emp.empStatus(db)), configured: !!(config.erpnext.url && config.erpnext.apiKey && config.erpnext.apiSecret), erpUrl: config.erpnext.url });
+  });
+  api.get('/erp-employee-sync/check', async (req, res) => {
+    empAdmin(req);
+    res.json(await emp.checkEmployees(empDeps()));
+  });
+  api.put('/erp-employee-sync/settings', async (req, res) => {
+    empAdmin(req);
+    res.json(await emp.saveEmpSettings(db, req.body ?? {}));
+  });
+  api.post('/erp-employee-sync/preview', async (req, res) => {
+    empAdmin(req);
+    res.json(await emp.previewEmployees(empDeps()));
+  });
+  api.post('/erp-employee-sync/run', async (req, res) => {
+    empAdmin(req);
+    const s = await emp.getEmpSettings(db);
+    res.json(await emp.runEmployeeSync(empDeps(), s.initialDoneAt ? 'manual' : 'initial', req.user!.id));
+  });
+  api.get('/erp-employee-sync/log', async (req, res) => {
+    empAdmin(req);
+    res.json(await emp.empLog(db, { status: req.query.status ? String(req.query.status) : undefined, q: req.query.q ? String(req.query.q) : undefined, page: Number(req.query.page) || 1 }));
+  });
+  api.post('/erp-employee-sync/log/:logId/retry', async (req, res) => {
+    empAdmin(req);
+    res.json(await emp.retryEmployee(empDeps(), id(req, 'logId', 'Log entry'), req.user!.id));
+  });
+  api.post('/erp-assignment-sync/scan', async (req, res) => {
+    empAdmin(req);
+    res.json(await assignSync.scanAssignments(empDeps(), 'preview', req.user!.id));
+  });
+  api.get('/erp-assignment-sync/reviews', async (req, res) => {
+    empAdmin(req);
+    res.json(await assignSync.listReviews(db, req.query.state ? String(req.query.state) : 'open'));
+  });
+  api.post('/erp-assignment-sync/reviews/:reviewId/apply', async (req, res) => {
+    empAdmin(req);
+    res.json(await assignSync.applyReview(db, id(req, 'reviewId', 'Review'), req.user!.id));
+  });
+  api.post('/erp-assignment-sync/reviews/:reviewId/dismiss', async (req, res) => {
+    empAdmin(req);
+    res.json(await assignSync.dismissReview(db, id(req, 'reviewId', 'Review'), req.user!.id));
   });
 
   // ---- Error Management (visibility enforced in the service) ----

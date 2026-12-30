@@ -87,7 +87,7 @@ export function fakeErpnext() {
     if (op === '=') return v === want || (typeof want !== 'number' && a === b);
     if (op === 'is') return want === 'set' ? a !== '' : a === '';
     if (op === 'in') return (want as unknown as unknown[]).map((x) => String(x).toLowerCase()).includes(a);
-    if (op === '>=' || op === '>' || op === '<=') { const x = String(v ?? ''); const y = String(want ?? ''); return op === '>=' ? x >= y : op === '>' ? x > y : x <= y; }
+    if (op === '>=' || op === '>' || op === '<=' || op === '<') { const x = String(v ?? ''); const y = String(want ?? ''); return op === '>=' ? x >= y : op === '>' ? x > y : op === '<' ? x < y : x <= y; }
     if (op === 'like') return new RegExp(`^${b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/%/g, '.*')}$`, 's').test(a);
     return false;
   };

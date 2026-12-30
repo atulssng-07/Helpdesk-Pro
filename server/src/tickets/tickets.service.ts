@@ -950,7 +950,7 @@ export async function createTicket(db: Db, raw: unknown, ctx: Ctx) {
   return created;
 }
 
-async function notifyTicketAgent(db: Db, t: Ticket, actorId: number) {
+export async function notifyTicketAgent(db: Db, t: Ticket, actorId: number) {
   const [site] = await db.select({ name: sites.siteName, customer: customers.customerName }).from(sites).innerJoin(customers, eq(customers.id, sites.customerId)).where(eq(sites.id, t.siteId)).limit(1);
   await notify(db, [t.agentId], { kind: 'ticket.assigned', title: `Work Order assigned: ${t.ticketNo} (${t.priority})`, body: `${site ? `${site.customer} – ${site.name}` : ''} · ${t.subject}`, link: `/tickets/${t.id}`, refModule: 'Ticket', refId: t.id }, actorId);
 }

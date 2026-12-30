@@ -419,6 +419,23 @@ export const engineers = pgTable(
     lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
     lastSource: varchar('last_source', { length: 10 }),
     lastAddress: varchar('last_address', { length: 300 }).notNull().default(''), // from Lystloc live tracking
+    // ---- ERPNext Employee (master; refreshed by the Employee sync, never edited here) ----
+    source: varchar('source', { length: 20 }).notNull().default('Manual'), // Manual | ERPNext
+    department: varchar('department', { length: 140 }).notNull().default(''),
+    company: varchar('company', { length: 140 }).notNull().default(''),
+    officialEmail: varchar('official_email', { length: 200 }).notNull().default(''),
+    employmentStatus: varchar('employment_status', { length: 30 }).notNull().default(''), // ERPNext: Active / Inactive / Suspended / Left
+    dateOfJoining: date('date_of_joining', { mode: 'string' }),
+    branch: varchar('branch', { length: 140 }).notNull().default(''),
+    reportsTo: varchar('reports_to', { length: 140 }).notNull().default(''), // ERPNext Employee ID
+    reportsToName: varchar('reports_to_name', { length: 140 }).notNull().default(''),
+    erpUserId: varchar('erp_user_id', { length: 200 }).notNull().default(''),
+    imageUrl: varchar('image_url', { length: 500 }).notNull().default(''),
+    erpSyncedAt: timestamp('erp_synced_at', { withTimezone: true }),
+    erpSyncStatus: varchar('erp_sync_status', { length: 30 }).notNull().default(''), // Synced | Left in ERPNext | Not an engineer designation
+    deactivatedBySync: boolean('deactivated_by_sync').notNull().default(false),
+    // Synced with a blank mobile or the default zone: the team fills these in here
+    detailsPending: boolean('details_pending').notNull().default(false),
     ...audit,
   },
   (t) => [
@@ -428,7 +445,8 @@ export const engineers = pgTable(
     uniqueIndex('engineers_lystloc_id_unique')
       .on(sql`lower(${t.lystlocEmployeeId})`)
       .where(sql`${t.lystlocEmployeeId} <> '' and ${t.deletedAt} is null`),
-    uniqueIndex('engineers_mobile_unique').on(t.mobile).where(sql`${t.deletedAt} is null`),
+    // Blank allowed for engineers synced from ERPNext without a mobile (filled in later)
+    uniqueIndex('engineers_mobile_unique').on(t.mobile).where(sql`${t.deletedAt} is null and ${t.mobile} <> ''`),
     uniqueIndex('engineers_user_unique').on(t.userId).where(sql`${t.userId} is not null and ${t.deletedAt} is null`),
     check('engineers_max_jobs_check', sql`${t.maxJobsPerDay} between 1 and 20`),
   ],
@@ -2539,5 +2557,53 @@ export const escalationRuns = pgTable(
     index('escalation_runs_started_idx').on(t.startedAt),
     check('escalation_runs_status_check', inList(t.status, ESCALATION_RUN_STATUSES)),
     check('escalation_runs_counts_check', sql`${t.evaluatedCount} >= 0 and ${t.openedCount} >= 0 and ${t.remindedCount} >= 0 and ${t.resolvedCount} >= 0`),
+  ],
+);
+
+// ---------------------------------------------------------------------------------------------
+// ERPNext Employee → Engineer sync log, and the ERPNext → HelpDesk assignment review list
+// ---------------------------------------------------------------------------------------------
+export const erpEmployeeSyncLog = pgTable(
+  'erp_employee_sync_log',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    runId: varchar('run_id', { length: 40 }).notNull(),
+    mode: varchar('mode', { length: 20 }).notNull(), // initial | schedule | retry | assignment
+    employeeId: varchar('employee_id', { length: 140 }).notNull().default(''),
+    employeeName: varchar('employee_name', { length: 200 }).notNull().default(''),
+    engineerId: bigint('engineer_id', { mode: 'number' }).references(() => engineers.id, { onDelete: 'set null' }),
+    operation: varchar('operation', { length: 30 }).notNull(), // created | updated | unchanged | deactivated | reactivated | linked-login | failed | ...
+    direction: varchar('direction', { length: 20 }).notNull().default('erp_to_hdp'),
+    status: varchar('status', { length: 15 }).notNull(), // success | failed | skipped
+    message: text('message').notNull().default(''),
+    retryCount: integer('retry_count').notNull().default(0),
+    byUser: integer('by_user').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('erp_emp_log_created_idx').on(t.createdAt), index('erp_emp_log_emp_idx').on(t.employeeId), index('erp_emp_log_status_idx').on(t.status)],
+);
+
+/** Engineer on an ERPNext Maintenance Visit differs from the Work Order's "Assigned to": proposed change or admin review. */
+export const erpAssignReviews = pgTable(
+  'erp_assign_reviews',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    ticketId: bigint('ticket_id', { mode: 'number' }).notNull().references(() => tickets.id, { onDelete: 'cascade' }),
+    mvName: varchar('mv_name', { length: 140 }).notNull(),
+    salesPerson: varchar('sales_person', { length: 140 }).notNull().default(''),
+    erpEmployeeId: varchar('erp_employee_id', { length: 140 }).notNull().default(''),
+    engineerId: bigint('engineer_id', { mode: 'number' }).references(() => engineers.id, { onDelete: 'set null' }),
+    proposedUserId: integer('proposed_user_id').references(() => users.id, { onDelete: 'set null' }),
+    currentUserId: integer('current_user_id').references(() => users.id, { onDelete: 'set null' }),
+    state: varchar('state', { length: 15 }).notNull().default('review'), // proposed | review | applied | dismissed
+    reason: text('reason').notNull().default(''),
+    erpModified: varchar('erp_modified', { length: 40 }).notNull().default(''),
+    decidedBy: integer('decided_by').references(() => users.id, { onDelete: 'set null' }),
+    decidedAt: timestamp('decided_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('erp_assign_reviews_open').on(t.ticketId).where(sql`${t.state} in ('proposed', 'review')`),
+    index('erp_assign_reviews_state_idx').on(t.state, t.createdAt),
   ],
 );
