@@ -68,7 +68,7 @@ describe('login', () => {
 
 describe('forgot / reset password', () => {
   it('is offered only when email and PUBLIC_URL are set', async () => {
-    expect((await request(testApp().app).get('/api/auth/options').expect(200)).body).toEqual({ passwordReset: false, signup: false, providers: [] });
+    expect((await request(testApp().app).get('/api/auth/options').expect(200)).body).toMatchObject({ passwordReset: false, signup: false, providers: [] });
     expect((await request(testApp(PUBLIC).app).get('/api/auth/options').expect(200)).body.passwordReset).toBe(true);
     // Without PUBLIC_URL the link would come from the Host header: refused
     await request(testApp().app).post('/api/auth/forgot').set(H).set('Host', 'evil.example').send({ email: 'a@b.co' }).expect(503);

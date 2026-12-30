@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router';
 import { api, ApiError, formatDate, formatDateTime } from '../api';
 import { useAuth } from '../App';
+import { EngineerLogin } from '../components/EngineerLogin';
 
 type Bar = { k: string; n: number };
 type Data = {
@@ -38,6 +39,7 @@ export function Engineer360() {
   const tab = (params.get('tab') ?? 'overview') as 'overview' | 'calls' | 'activity';
   const [d, setD] = useState<Data | null>(null);
   const [err, setErr] = useState('');
+  const [tick, setTick] = useState(0);
   const set = (patch: Record<string, string>) => {
     const p = new URLSearchParams(params);
     for (const [k, v] of Object.entries(patch)) (v ? p.set(k, v) : p.delete(k));
@@ -51,7 +53,7 @@ export function Engineer360() {
     api<Data>('GET', `/engineers/${engineerId}/360?${p}`)
       .then(setD)
       .catch((e) => setErr(e instanceof ApiError ? e.message : 'Could not load.'));
-  }, [engineerId, from, to]);
+  }, [engineerId, from, to, tick]);
 
   if (err) return <div className="alert alert-error">{err}</div>;
   const e = d?.engineer;
@@ -126,9 +128,10 @@ export function Engineer360() {
           </div>
         </section>
       )}
+      {e && <EngineerLogin engineerId={e.id} onChange={() => setTick((t) => t + 1)} />}
       {d?.noLogin && (
         <div className="alert alert-warn">
-          No HelpDesk login is linked to this engineer, so no Work Orders can be counted. Link a login on the engineer form{user?.isAdmin ? ' (or give the ERPNext user the same e-mail as a HelpDesk login and sync again)' : ''}.
+          No HelpDesk login is linked to this engineer, so no Work Orders can be counted. Create or link a login above{user?.isAdmin ? ' (or give the ERPNext user the same e-mail as a HelpDesk login and sync again)' : ''}.
         </div>
       )}
 

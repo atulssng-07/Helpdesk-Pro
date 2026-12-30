@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 /**
  * 1.13 User: logins (Users screen).
  *
@@ -39,6 +40,14 @@ export async function listUsers(db: Db) {
       telegramChatId: users.telegramChatId,
       isActive: users.isActive,
       lastLoginAt: users.lastLoginAt,
+      accountStatus: users.accountStatus,
+      accessType: users.accessType,
+      designation: users.designation,
+      department: users.department,
+      reportingManagerId: users.reportingManagerId,
+      activatedAt: users.activatedAt,
+      createdAt: users.createdAt,
+      employeeId: sql<string | null>`(select e.erpnext_employee_id from engineers e where e.user_id = "users"."id" and e.deleted_at is null limit 1)`,
       roleProfileId: users.roleProfileId,
       roleProfileName: roleProfiles.name,
       engineerId: sql<number | null>`(select e.id::int from engineers e where e.user_id = "users"."id" and e.deleted_at is null limit 1)`,
@@ -89,6 +98,11 @@ const inputSchema = z.object({
   engineerId: z.union([z.number(), z.string()]).nullable().optional(),
   isActive: z.boolean().default(true),
   password: z.string().optional(),
+  // Onboarding
+  accessType: z.enum(['invite', 'manual']).default('manual'), // invite = the user sets the password from an invitation link
+  designation: z.string().max(140).default(''),
+  department: z.string().max(140).default(''),
+  reportingManagerId: z.union([z.number(), z.string()]).nullable().optional(),
 });
 
 async function validate(db: Db, raw: unknown, me: User, current?: User) {
@@ -128,9 +142,15 @@ async function validate(db: Db, raw: unknown, me: User, current?: User) {
   }
   if (i.isActive && !f.roleIds && !roleIds.length && !profileRoleIds.length) f.roleIds = 'Give at least one role, or a role profile.';
 
-  if (!current) {
+  const invite = !current && i.accessType === 'invite';
+  if (!current && !invite) {
     const problem = passwordProblem(i.password ?? '');
     if (problem) f.password = problem;
+  }
+  const reportingManagerId = i.reportingManagerId === null || i.reportingManagerId === undefined || i.reportingManagerId === '' ? null : Number(i.reportingManagerId);
+  if (reportingManagerId !== null) {
+    if (current && reportingManagerId === current.id) f.reportingManagerId = 'A user cannot report to themselves.';
+    else if (!Number.isInteger(reportingManagerId) || !(await db.select({ id: users.id }).from(users).where(eq(users.id, reportingManagerId)).limit(1)).length) f.reportingManagerId = 'Choose a user from the list.';
   }
 
   if (current && current.id === me.id && !i.isActive) f.isActive = 'You cannot switch off your own login.';
@@ -151,7 +171,17 @@ async function validate(db: Db, raw: unknown, me: User, current?: User) {
   }
 
   if (Object.keys(f).length) throw invalid(f);
-  return { values: { fullName, email, mobile, telegramChatId, isActive: i.isActive, roleProfileId }, roleIds, engineerId, password: i.password ?? '' };
+  // Account status: an invited / signed-up account keeps its state; otherwise Active / Inactive follows the switch
+  const pending = current && ['Invited', 'Unverified', 'Pending Approval'].includes(current.accountStatus);
+  const accountStatus = invite ? 'Invited' : pending ? current!.accountStatus : i.isActive ? 'Active' : 'Inactive';
+  const isActive = accountStatus === 'Active';
+  return {
+    values: { fullName, email, mobile, telegramChatId, isActive, accountStatus, roleProfileId, designation: i.designation.trim(), department: i.department.trim(), reportingManagerId },
+    roleIds,
+    engineerId,
+    password: i.password ?? '',
+    invite,
+  };
 }
 
 async function setLinks(tx: Tx, userId: number, roleIds: number[], engineerId: number | null) {
@@ -164,10 +194,14 @@ async function setLinks(tx: Tx, userId: number, roleIds: number[], engineerId: n
 const publicRow = ({ passwordHash: _p, ...rest }: User, roleIds: number[]) => ({ ...rest, roleIds });
 
 export async function createUser(db: Db, raw: unknown, me: User) {
-  const { values, roleIds, engineerId, password } = await validate(db, raw, me);
-  const passwordHash = await hashPassword(password);
+  const { values, roleIds, engineerId, password, invite } = await validate(db, raw, me);
+  // Invitation: an unusable random password until the person activates the account
+  const passwordHash = await hashPassword(invite ? randomBytes(24).toString('base64url') : password);
   return db.transaction(async (tx) => {
-    const [u] = await tx.insert(users).values({ ...values, username: values.email, passwordHash }).returning();
+    const [u] = await tx
+      .insert(users)
+      .values({ ...values, username: values.email, passwordHash, accessType: invite ? 'Invitation' : 'Manual', createdBy: me.id, activatedAt: invite ? null : new Date() })
+      .returning();
     await setLinks(tx, u!.id, roleIds, engineerId);
     return publicRow(u!, roleIds);
   });

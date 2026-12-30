@@ -42,6 +42,7 @@ const AssetList = lazy(() => import('./pages/AssetList').then((m) => ({ default:
 const Engineer360 = lazy(() => import('./pages/Engineer360').then((m) => ({ default: m.Engineer360 })));
 const ErpEmployeeSync = lazy(() => import('./pages/settings/ErpEmployeeSync').then((m) => ({ default: m.ErpEmployeeSync })));
 const ErrorLogs = lazy(() => import('./pages/ErrorLogs').then((m) => ({ default: m.ErrorLogs })));
+const UserAccess = lazy(() => import('./pages/settings/UserAccess').then((m) => ({ default: m.UserAccess })));
 const ErrorManagement = lazy(() => import('./pages/settings/ErrorManagement').then((m) => ({ default: m.ErrorManagement })));
 const AssetImport = lazy(() => import('./pages/AssetImport').then((m) => ({ default: m.AssetImport })));
 const ContactForm = lazy(() => import('./pages/ContactForm').then((m) => ({ default: m.ContactForm })));
@@ -70,6 +71,9 @@ const CompanySettings = lazy(() => import('./pages/settings/Settings').then((m) 
 const Login = lazy(() => import('./pages/Login').then((m) => ({ default: m.Login })));
 const ForgotPassword = lazy(() => import('./pages/Login').then((m) => ({ default: m.ForgotPassword })));
 const ResetPassword = lazy(() => import('./pages/Login').then((m) => ({ default: m.ResetPassword })));
+const ActivateAccount = lazy(() => import('./pages/Login').then((m) => ({ default: m.ActivateAccount })));
+const VerifyEmail = lazy(() => import('./pages/Login').then((m) => ({ default: m.VerifyEmail })));
+const SignUp = lazy(() => import('./pages/Login').then((m) => ({ default: m.SignUp })));
 const SiteForm = lazy(() => import('./pages/SiteForm').then((m) => ({ default: m.SiteForm })));
 const ServiceReportWizard = lazy(() => import('./pages/reports/ServiceReportWizard').then((m) => ({ default: m.ServiceReportWizard })));
 const ProjectList = lazy(() => import('./pages/projects/Projects').then((m) => ({ default: m.ProjectList })));
@@ -95,7 +99,8 @@ const SiteList = lazy(() => import('./pages/SiteList').then((m) => ({ default: m
 
 // ---- Logged-in user ------------------------------------------------------
 
-const AUTH_PATHS = new Set(['/login', '/forgot-password', '/reset-password']);
+const AUTH_PATHS = new Set(['/login', '/forgot-password', '/reset-password', '/signup', '/activate-account', '/verify-email']);
+const isAuthPath = (p: string) => AUTH_PATHS.has(p) || p.startsWith('/activate-account/') || p.startsWith('/verify-email/');
 
 type Auth = { user: User | null; setUser: (u: User | null) => void; expired?: boolean };
 const AuthContext = createContext<Auth>({ user: null, setUser: () => undefined });
@@ -209,7 +214,7 @@ export function App() {
   };
 
   // Sign-in pages: their own light frame (the app frame and pages are not loaded)
-  if (AUTH_PATHS.has(location.pathname) || !user) {
+  if (isAuthPath(location.pathname) || !user) {
     return (
       <AuthContext.Provider value={{ user, setUser: signIn, expired }}>
         <BrandingProvider>
@@ -218,6 +223,9 @@ export function App() {
               <Route path="/login" element={<Login />} />
               <Route path="/forgot-password" element={<ForgotPassword />} />
               <Route path="/reset-password" element={<ResetPassword />} />
+              <Route path="/activate-account/:token?" element={<ActivateAccount />} />
+              <Route path="/verify-email/:token?" element={<VerifyEmail />} />
+              <Route path="/signup" element={<SignUp />} />
               <Route path="*" element={<Navigate to="/login" replace state={{ from: location.pathname + location.search, expired }} />} />
             </Routes>
           </Suspense>
@@ -285,6 +293,7 @@ export function App() {
           <Route path="/settings/projects" element={page(<ProjectSettings />)} />
           <Route path="/settings/erp-wo-sync" element={page(<ErpWoSync />)} />
           <Route path="/settings/error-management" element={page(<ErrorManagement />)} />
+          <Route path="/settings/user-access" element={page(<UserAccess />)} />
           <Route path="/settings/erp-employee-sync" element={page(<ErpEmployeeSync />)} />
           <Route path="/system/error-logs" element={page(<ErrorLogs />)} />
           <Route path="/settings/feedback" element={page(<FeedbackSettingsPage />)} />
