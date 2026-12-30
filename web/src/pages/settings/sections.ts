@@ -56,6 +56,7 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     title: 'Integrations',
     links: [
+      { to: '/settings/erp-employee-sync', label: 'ERPNext Employee Sync', hint: 'Engineers from ERPNext Employees (Engineer, Network Engineer, Field Engineer); ERPNext → HelpDesk assignments', adminOnly: true },
       { to: '/sync-log', label: 'ERPNext Sync', hint: 'Customers, contacts, sites, holidays — status and retry', doc: 'Sync Log' },
       { to: '/settings/erp-wo-sync', label: 'ERPNext Work Order Sync', hint: 'Work orders ↔ ERPNext Maintenance Visits: setup, initial sync, log, conflicts', doc: 'Sync Log' },
     ],

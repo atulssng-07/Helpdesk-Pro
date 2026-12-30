@@ -54,6 +54,7 @@ function EngineerFormInner() {
   const [showBase, setShowBase] = useState(false);
   const [users, setUsers] = useState<UserOption[]>([]);
   const [current, setCurrent] = useState<Engineer | null>(null);
+  const fromErp = current?.source === 'ERPNext';
   const [form, setForm] = useState<Form>(EMPTY);
   const [rows, setRows] = useState<SkillRow[]>([blankRow()]);
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -167,18 +168,26 @@ function EngineerFormInner() {
         </div>
       )}
 
+      {current && fromErp && (
+        <div className={`alert ${current.detailsPending ? 'alert-warn' : 'alert-info'}`}>
+          {current.detailsPending ? <b>Needs details: </b> : null}
+          Synced from ERPNext ({current.erpnextEmployeeId}{current.department ? ` · ${current.department}` : ''}{current.branch ? ` · ${current.branch}` : ''}). Name, designation and Employee ID come from ERPNext.
+          {current.detailsPending && ' Fill in the mobile, check the base zone, add skills and save.'}{' '}
+          <Link to={`/engineers/${current.id}/360`}>Open 360° dashboard</Link>
+        </div>
+      )}
       <form className="card form form-wide" onSubmit={submit} noValidate>
         <div className="field-row">
           <div className="field">
             <label htmlFor="engineerName">
               Engineer Name <span className="req">*</span>
             </label>
-            <input type="text" maxLength={140} value={form.engineerName} onChange={(e) => set('engineerName', e.target.value)} {...a11y('engineerName')} />
+            <input type="text" maxLength={140} value={form.engineerName} readOnly={fromErp} title={fromErp ? 'From ERPNext' : undefined} onChange={(e) => set('engineerName', e.target.value)} {...a11y('engineerName')} />
             {err('engineerName')}
           </div>
           <div className="field">
             <label htmlFor="designation">Designation</label>
-            <input type="text" maxLength={140} placeholder="e.g. Service Engineer" value={form.designation} onChange={(e) => set('designation', e.target.value)} {...a11y('designation')} />
+            <input type="text" maxLength={140} placeholder="e.g. Service Engineer" value={form.designation} readOnly={fromErp} title={fromErp ? 'From ERPNext' : undefined} onChange={(e) => set('designation', e.target.value)} {...a11y('designation')} />
             {err('designation')}
           </div>
         </div>
@@ -188,7 +197,7 @@ function EngineerFormInner() {
             <label htmlFor="erpnextEmployeeId">
               ERPNext Employee ID <span className="req">*</span>
             </label>
-            <input type="text" maxLength={140} placeholder="e.g. HR-EMP-00012" value={form.erpnextEmployeeId} onChange={(e) => set('erpnextEmployeeId', e.target.value)} {...a11y('erpnextEmployeeId')} />
+            <input type="text" maxLength={140} placeholder="e.g. HR-EMP-00012" value={form.erpnextEmployeeId} readOnly={fromErp} title={fromErp ? 'From ERPNext' : undefined} onChange={(e) => set('erpnextEmployeeId', e.target.value)} {...a11y('erpnextEmployeeId')} />
             <p className="hint">Used to send job hours and costs back to ERPNext.</p>
             {err('erpnextEmployeeId')}
           </div>

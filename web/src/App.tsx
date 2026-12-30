@@ -39,6 +39,8 @@ const Account = lazy(() => import('./pages/Account').then((m) => ({ default: m.A
 const UserList = lazy(() => import('./pages/UserList').then((m) => ({ default: m.UserList })));
 const AssetForm = lazy(() => import('./pages/AssetForm').then((m) => ({ default: m.AssetForm })));
 const AssetList = lazy(() => import('./pages/AssetList').then((m) => ({ default: m.AssetList })));
+const Engineer360 = lazy(() => import('./pages/Engineer360').then((m) => ({ default: m.Engineer360 })));
+const ErpEmployeeSync = lazy(() => import('./pages/settings/ErpEmployeeSync').then((m) => ({ default: m.ErpEmployeeSync })));
 const ErrorLogs = lazy(() => import('./pages/ErrorLogs').then((m) => ({ default: m.ErrorLogs })));
 const ErrorManagement = lazy(() => import('./pages/settings/ErrorManagement').then((m) => ({ default: m.ErrorManagement })));
 const AssetImport = lazy(() => import('./pages/AssetImport').then((m) => ({ default: m.AssetImport })));
@@ -254,6 +256,7 @@ export function App() {
           <Route path="/engineers" element={page(<EngineerList />)} />
           <Route path="/engineers/new" element={page(<EngineerForm />)} />
           <Route path="/engineers/:engineerId/edit" element={page(<EngineerForm />)} />
+          <Route path="/engineers/:engineerId/360" element={page(<Engineer360 />)} />
           <Route path="/engineers/:engineerId/performance" element={page(<EngineerAnalytics />)} />
           <Route path="/performance" element={page(<PerformanceView />)} />
           <Route path="/performance-settings" element={page(<PerformanceSettings />)} />
@@ -282,6 +285,7 @@ export function App() {
           <Route path="/settings/projects" element={page(<ProjectSettings />)} />
           <Route path="/settings/erp-wo-sync" element={page(<ErpWoSync />)} />
           <Route path="/settings/error-management" element={page(<ErrorManagement />)} />
+          <Route path="/settings/erp-employee-sync" element={page(<ErpEmployeeSync />)} />
           <Route path="/system/error-logs" element={page(<ErrorLogs />)} />
           <Route path="/settings/feedback" element={page(<FeedbackSettingsPage />)} />
           <Route path="/serials" element={page(<SerialSearch />)} />

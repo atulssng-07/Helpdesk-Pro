@@ -12,6 +12,8 @@ import { appSettings } from './db/schema.js';
 import { runWoSync, setWoSyncKick } from './erpnext/wo-sync.js';
 import { startEscalationScheduler, stopEscalationScheduler } from './escalations/scheduler.js';
 import { scheduledDnImport } from './erpnext/dn-assets.js';
+import { runEmployeeSync } from './erpnext/employee-sync.js';
+import { scanAssignments } from './erpnext/assign-sync.js';
 
 const config = loadConfig();
 assertSessionSecret(config);
@@ -80,6 +82,16 @@ if (config.env !== 'test') {
   setTimeout(() => void woSync(), 45_000).unref();
   setInterval(() => void woSync(), 2 * 60_000).unref();
   // ERPNext Delivery Notes → assets: newly submitted notes, every 30 minutes (only when switched on after a passed test)
+  // ERPNext Employees → Engineers, then ERPNext → HelpDesk assignments: every 30 minutes, only when switched on
+  setInterval(
+    () =>
+      void (async () => {
+        const d = { db, erp: config.erpnext };
+        await runEmployeeSync(d, 'schedule', null).catch((e) => jobFailed('ERPNext Employee sync', 'Engineers', e));
+        await scanAssignments(d, 'schedule', null).catch((e) => jobFailed('ERPNext assignment sync', 'Engineers', e));
+      })(),
+    30 * 60_000,
+  ).unref();
   setInterval(() => void scheduledDnImport({ db, erp: config.erpnext }).catch((e) => (console.error('[dn-assets]', e), jobFailed('ERPNext Delivery Note → Asset import', 'Assets', e))), 30 * 60_000).unref();
   setTimeout(cleanup, 60_000).unref();
   setInterval(cleanup, 24 * 60 * 60_000).unref();

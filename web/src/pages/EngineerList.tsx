@@ -1,72 +1,76 @@
-/** 1.6 Engineers: search and filter by zone, skill, status, lead. */
+/** 1.6 Engineers: search and filter; ERPNext details and call counts (Work Orders "Assigned to" the engineer's login). */
 import { PageActions } from '../components/PageNav';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router';
-import { api, ApiError, getMeta, getSkills, getZones, type EngineerList as ListData, type Skill, type Zone } from '../api';
-import { Can } from '../App';
+import { api, ApiError, formatDateTime, getSkills, getZones, type EngineerList as ListData, type Skill, type Zone } from '../api';
+import { Can, useAuth } from '../App';
 
 const STATUS_BADGE: Record<string, string> = { Active: 'badge', 'On leave': 'badge badge-amber', Left: 'badge badge-grey' };
+const KEYS = ['q', 'zoneId', 'skillId', 'designation', 'department', 'active', 'source', 'needsDetails', 'canLead', 'from', 'to'] as const;
 
 export function EngineerList() {
-  const [statuses, setStatuses] = useState<string[]>(['Active', 'On leave', 'Left']);
-  useEffect(() => {
-    getMeta().then((m) => setStatuses(m.optionsAll.engineerStatuses)).catch(() => undefined);
-  }, []);
+  const { user } = useAuth();
   const [params, setParams] = useSearchParams();
-  const q = params.get('q') ?? '';
-  const zoneId = params.get('zoneId') ?? '';
-  const skillId = params.get('skillId') ?? '';
-  const status = params.get('status') ?? '';
-  const canLead = params.get('canLead') ?? '';
+  const get = (k: string) => params.get(k) ?? '';
   const page = Number(params.get('page') ?? '1') || 1;
-
   const [data, setData] = useState<ListData | null>(null);
   const [zones, setZones] = useState<Zone[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
-  const [search, setSearch] = useState(q);
+  const [search, setSearch] = useState(get('q'));
   const [error, setError] = useState('');
 
-  useEffect(() => setSearch(q), [q]);
+  useEffect(() => setSearch(get('q')), [params]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     getZones().then(setZones).catch(() => undefined);
     getSkills().then(setSkills).catch(() => undefined);
   }, []);
-
+  const qs = KEYS.map((k) => `${k}=${encodeURIComponent(get(k))}`).join('&');
   useEffect(() => {
     const query = new URLSearchParams();
-    if (q) query.set('q', q);
-    if (zoneId) query.set('zoneId', zoneId);
-    if (skillId) query.set('skillId', skillId);
-    if (status) query.set('status', status);
-    if (canLead) query.set('canLead', canLead);
+    for (const k of KEYS) if (get(k)) query.set(k, get(k));
     if (page > 1) query.set('page', String(page));
     setData(null);
     api<ListData>('GET', `/engineers?${query}`)
       .then(setData)
       .catch((err) => setError(err instanceof ApiError ? err.message : 'Could not load engineers.'));
-  }, [q, zoneId, skillId, status, canLead, page]);
+  }, [qs, page]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const update = (changes: Record<string, string>) => {
     const next = new URLSearchParams(params);
-    for (const [k, v] of Object.entries(changes)) {
-      if (v) next.set(k, v);
-      else next.delete(k);
-    }
+    for (const [k, v] of Object.entries(changes)) (v ? next.set(k, v) : next.delete(k));
     if (!('page' in changes)) next.delete('page');
     setParams(next);
   };
-
   const submit = (e: FormEvent) => {
     e.preventDefault();
     update({ q: search.trim() });
   };
+  const sel = (k: string, label: string, opts: [string, string][]) => (
+    <select value={get(k)} onChange={(e) => update({ [k]: e.target.value })} aria-label={label}>
+      {opts.map(([v, l]) => (
+        <option key={v} value={v}>
+          {l}
+        </option>
+      ))}
+    </select>
+  );
+  const period = get('from') || get('to');
 
   return (
     <>
       <PageActions>
-        <Link to="/skills" className="skills-link">Skills List</Link>
+        {user?.isAdmin && (
+          <Link to="/settings/erp-employee-sync" className="skills-link">
+            ERPNext Employee Sync
+          </Link>
+        )}
+        <Link to="/skills" className="skills-link">
+          Skills List
+        </Link>
         <Can doc="Engineer" action="create">
-          <Link to="/engineers/new" className="btn">+ Add engineer</Link>
+          <Link to="/engineers/new" className="btn">
+            + Add engineer
+          </Link>
         </Can>
       </PageActions>
 
@@ -77,68 +81,61 @@ export function EngineerList() {
       )}
 
       <form className="filters" onSubmit={submit}>
-        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Name, employee ID, mobile" aria-label="Search engineers" />
-        <select value={zoneId} onChange={(e) => update({ zoneId: e.target.value })} aria-label="Zone">
-          <option value="">All zones</option>
-          {zones.map((z) => (
-            <option key={z.id} value={z.id}>
-              {z.name}
-            </option>
-          ))}
-        </select>
-        <select value={skillId} onChange={(e) => update({ skillId: e.target.value })} aria-label="Skill">
-          <option value="">All skills</option>
-          {skills.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.name}
-            </option>
-          ))}
-        </select>
-        <select value={status} onChange={(e) => update({ status: e.target.value })} aria-label="Status">
-          <option value="">All statuses</option>
-          {statuses.map((s) => (
-            <option key={s}>{s}</option>
-          ))}
-        </select>
-        <select value={canLead} onChange={(e) => update({ canLead: e.target.value })} aria-label="Can lead">
-          <option value="">Lead: any</option>
-          <option value="yes">Can lead</option>
-          <option value="no">Cannot lead</option>
-        </select>
+        <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Engineer, employee ID, mobile, email" aria-label="Search engineers" />
+        {sel('designation', 'Designation', [['', 'All designations'], ...(data?.facets?.designations ?? []).map((d) => [d, d] as [string, string])])}
+        {sel('department', 'Department', [['', 'All departments'], ...(data?.facets?.departments ?? []).map((d) => [d, d] as [string, string])])}
+        {sel('active', 'Active', [['', 'Active & inactive'], ['active', 'Active'], ['inactive', 'Inactive (on leave / left)']])}
+        {sel('zoneId', 'Zone', [['', 'All zones'], ...zones.map((z) => [String(z.id), z.name] as [string, string])])}
+        {sel('skillId', 'Skill', [['', 'All skills'], ...skills.map((s) => [String(s.id), s.name] as [string, string])])}
+        {sel('source', 'Source', [['', 'Any source'], ['ERPNext', 'From ERPNext'], ['Manual', 'Added here']])}
+        {sel('needsDetails', 'Needs details', [['', 'Details: any'], ['yes', 'Needs details']])}
+        <label className="filter-date">
+          <span className="muted small">Calls from</span>
+          <input type="date" value={get('from')} onChange={(e) => update({ from: e.target.value })} aria-label="Calls from" />
+          <span className="muted small">to</span>
+          <input type="date" value={get('to')} onChange={(e) => update({ to: e.target.value })} aria-label="Calls to" />
+        </label>
         <button type="submit" className="btn btn-secondary">
           Search
         </button>
-        {(q || zoneId || skillId || status || canLead) && (
+        {KEYS.some((k) => get(k)) && (
           <Link to="/engineers" className="link">
             Clear
           </Link>
         )}
       </form>
+      <p className="small muted" style={{ margin: '-4px 0 8px' }}>
+        Calls = Work Orders whose “Assigned to” is the engineer’s login{period ? ', created in the chosen period' : ''}.
+      </p>
 
       <div className="table-wrap">
-        <table>
+        <table className="eng-table">
           <thead>
             <tr>
               <th>Engineer</th>
-              <th>Employee ID</th>
-              <th>Mobile</th>
-              <th>Zone</th>
-              <th>Skills</th>
-              <th>Jobs/day</th>
+              <th>Department</th>
+              <th>Email · Mobile</th>
+              <th className="num" title="Total assigned calls">Assigned</th>
+              <th className="num">Open</th>
+              <th className="num">In Progress</th>
+              <th className="num" title="Resolved">Completed</th>
+              <th className="num">Closed</th>
+              <th>Last active</th>
               <th>Status</th>
+              <th aria-label="Actions" />
             </tr>
           </thead>
           <tbody>
             {!data && (
               <tr>
-                <td colSpan={7} className="empty">
+                <td colSpan={11} className="empty">
                   Loading…
                 </td>
               </tr>
             )}
             {data?.items.length === 0 && (
               <tr>
-                <td colSpan={7} className="empty">
+                <td colSpan={11} className="empty">
                   No engineers found.
                 </td>
               </tr>
@@ -146,17 +143,43 @@ export function EngineerList() {
             {data?.items.map((e) => (
               <tr key={e.id}>
                 <td>
-                  <Link to={`/engineers/${e.id}/edit`}>{e.engineerName}</Link>
+                  <Link to={`/engineers/${e.id}/360`}>{e.engineerName}</Link>
                   {e.canLead && <span className="badge badge-blue" style={{ marginLeft: 6 }}>Lead</span>}
-                  {e.designation && <div className="muted small">{e.designation}</div>}
+                  <div className="sub">
+                    {e.designation || '—'} · <span className="mono">{e.erpnextEmployeeId}</span>
+                    {e.source === 'ERPNext' && <span className="badge badge-grey eng-src">ERPNext</span>}
+                  </div>
+                  {e.detailsPending && <span className="badge badge-amber">Needs details</span>}
                 </td>
-                <td className="mono">{e.erpnextEmployeeId}</td>
-                <td>{e.mobile}</td>
-                <td>{e.zone}</td>
-                <td>{e.skills.length ? e.skills.join(', ') : <span className="muted">—</span>}</td>
-                <td>{e.maxJobsPerDay}</td>
+                <td className="small">{e.department || <span className="muted">—</span>}</td>
+                <td className="small">
+                  {e.officialEmail || <span className="muted">—</span>}
+                  <div className="sub">{e.mobile || <span className="text-warn">no mobile</span>}</div>
+                </td>
+                {e.calls && e.userId ? (
+                  <>
+                    <td className="num">
+                      <b>{e.calls.assigned}</b>
+                    </td>
+                    <td className="num">{e.calls.open}</td>
+                    <td className="num">{e.calls.inProgress}</td>
+                    <td className="num">{e.calls.completed}</td>
+                    <td className="num">{e.calls.closed}</td>
+                  </>
+                ) : (
+                  <td colSpan={5} className="muted small" title="Calls are counted by the Work Order's Assigned to login">
+                    No login linked
+                  </td>
+                )}
+                <td className="small nowrap">{e.calls?.lastActive ? formatDateTime(e.calls.lastActive) : '—'}</td>
                 <td>
                   <span className={STATUS_BADGE[e.status] ?? 'badge'}>{e.status}</span>
+                  {e.erpSyncStatus && e.erpSyncStatus !== 'Synced' && <div className="sub">{e.erpSyncStatus}</div>}
+                </td>
+                <td className="nowrap small">
+                  <Link to={`/engineers/${e.id}/360`}>360°</Link>
+                  {' · '}
+                  <Link to={`/engineers/${e.id}/edit`}>Edit</Link>
                 </td>
               </tr>
             ))}
