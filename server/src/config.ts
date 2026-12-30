@@ -55,7 +55,12 @@ const schema = z.object({
   MAP_TILE_MAX_ZOOM: int(19),
   ROUTING_TIMEOUT_SECONDS: int(8),
   ROAD_FACTOR: z.string().default('1.3'), // straight line × this when the road service is down
-  PUBLIC_URL: z.string().default(''), // e.g. https://service.dreamzcraft.com (links sent to customers)
+  PUBLIC_URL: z.string().default(''), // e.g. https://service.dreamzcraft.com (all links in emails: invitations, password reset, feedback)
+  APP_URL: z.string().default(''), // same as PUBLIC_URL; used only when PUBLIC_URL is blank
+  APP_ENV: z.enum(['development', 'staging', 'production', '']).default(''), // blank = follow NODE_ENV
+  // Set automatically inside GitHub Codespaces (used only outside production when PUBLIC_URL is blank)
+  CODESPACE_NAME: z.string().default(''),
+  GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: z.string().default(''),
   LOCATION_API_KEY: z.string().default(''), // Lystloc → HelpDesk Pro location push (blank = off)
   // Lystloc's own API (site-visit check-ins); key from Lystloc, server only
   LYSTLOC_API_BASE: z.string().default('https://api.lystloc.com'),
@@ -114,6 +119,7 @@ export type ErpnextSettings = {
 
 export type Config = {
   env: 'development' | 'production' | 'test';
+  access: { appEnv: 'development' | 'staging' | 'production'; publicUrl: string; publicUrlSource: '' | 'PUBLIC_URL' | 'APP_URL' | 'Codespaces'; codespaceName: string; port: number };
   port: number;
   databaseUrl: string;
   sessionSecret: string;
@@ -156,9 +162,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error(`Invalid settings in .env:\n${problems}`);
   }
   const e = parsed.data;
+  // One public address for every link that leaves the app. PUBLIC_URL (or APP_URL) wins; in development a
+  // GitHub Codespace's forwarded address is used when neither is set. Never the request's Host header.
+  const appEnv: Config['access']['appEnv'] = e.APP_ENV || (e.NODE_ENV === 'production' ? 'production' : e.NODE_ENV === 'test' ? 'development' : 'development');
+  const cleanUrl = (u: string) => u.trim().replace(/\/+$/, '');
+  const codespacesUrl = e.CODESPACE_NAME && e.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN ? `https://${e.CODESPACE_NAME}-${e.PORT}.${e.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN}` : '';
+  const publicUrlSource: Config['access']['publicUrlSource'] = cleanUrl(e.PUBLIC_URL) ? 'PUBLIC_URL' : cleanUrl(e.APP_URL) ? 'APP_URL' : codespacesUrl && appEnv !== 'production' ? 'Codespaces' : '';
+  const publicUrl = cleanUrl(e.PUBLIC_URL) || cleanUrl(e.APP_URL) || (appEnv !== 'production' ? codespacesUrl : '');
 
   return {
     env: e.NODE_ENV,
+    access: { appEnv, publicUrl, publicUrlSource, codespaceName: e.CODESPACE_NAME, port: e.PORT },
     port: e.PORT,
     databaseUrl: e.DATABASE_URL,
     sessionSecret: e.SESSION_SECRET || (e.NODE_ENV === 'test' ? 'test-only-session-secret-not-for-real-use' : ''),
@@ -194,7 +208,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       routingUrl: e.ROUTING_URL.replace(/\/+$/, ''),
       timeoutSeconds: Math.max(2, e.ROUTING_TIMEOUT_SECONDS),
       roadFactor: Math.min(3, Math.max(1, Number(e.ROAD_FACTOR) || 1.3)),
-      publicUrl: e.PUBLIC_URL.replace(/\/+$/, ''),
+      publicUrl,
       locationApiKey: e.LOCATION_API_KEY,
       keepDays: Math.max(7, e.LOCATION_KEEP_DAYS),
     },

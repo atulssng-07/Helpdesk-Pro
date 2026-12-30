@@ -1,7 +1,7 @@
 /**
  * Sign-in pages: Login, Forgot password, Reset password — one small chunk, loaded without the
- * app frame. Only what the server supports is shown (GET /auth/options): there is no public
- * sign-up (accounts come from an administrator) and no Google / Microsoft login today.
+ * app frame, plus account activation (invitation link), email verification and sign-up (only
+ * when an administrator opens it). Only what the server supports is shown (GET /auth/options).
  */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router';
@@ -10,7 +10,7 @@ import { api, ApiError, type User } from '../api';
 import { homeFor, useAuth } from '../App';
 import { Logo, useBranding } from '../branding';
 
-type Options = { passwordReset: boolean; signup: boolean; providers: string[] };
+type Options = { passwordReset: boolean; signup: boolean; signupNeedsApproval?: boolean; allowedDomains?: string[]; providers: string[] };
 let optionsCache: Promise<Options> | null = null;
 const loadOptions = () => (optionsCache ??= api<Options>('GET', '/auth/options').catch(() => ({ passwordReset: false, signup: false, providers: [] })));
 const useOptions = () => {
@@ -182,7 +182,7 @@ export function Login() {
   const { user, setUser } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const state = (location.state as { from?: string; expired?: boolean; username?: string; reset?: boolean } | null) ?? {};
+  const state = (location.state as { from?: string; expired?: boolean; username?: string; reset?: boolean; activated?: boolean } | null) ?? {};
   const options = useOptions();
   const { branding } = useBranding();
   const remembered = store.get();
@@ -233,10 +233,12 @@ export function Login() {
       <p className="auth-sub">Sign in to manage work orders, visits and reports.</p>
       {state.expired && !error && <Notice tone="info">Your session ended. Please sign in again.</Notice>}
       {state.reset && !error && <Notice tone="success">Password changed. Sign in with your new password.</Notice>}
+      {state.activated && !error && <Notice tone="success">Your account is active. Sign in with your email and the password you just chose.</Notice>}
       {error && (
         <Notice tone="error">
           {error.text}
           {error.reason === 'disabled' && <span className="auth-notice-more">Ask your administrator to turn your login back on.</span>}
+          {error.reason === 'invited' && <span className="auth-notice-more">Open the activation link in your invitation email, or ask your administrator to send a new one.</span>}
         </Notice>
       )}
       <form onSubmit={submit} noValidate>
@@ -292,9 +294,16 @@ export function Login() {
       </form>
       {options && !options.passwordReset && <p className="auth-small">Forgot your password? Ask your administrator to reset it.</p>}
       <div className="auth-divider" />
-      <p className="auth-small">
-        New to {branding.appName}? Accounts are created by your administrator. <b>Contact your administrator to request access.</b>
-      </p>
+      {options?.signup ? (
+        <p className="auth-small">
+          New to {branding.appName}? <Link to="/signup" className="auth-link">Create an account</Link>
+          {options.signupNeedsApproval ? ' — an administrator approves new accounts.' : '.'}
+        </p>
+      ) : (
+        <p className="auth-small">
+          New to {branding.appName}? Accounts are created by your administrator. <b>Contact your administrator to request access.</b>
+        </p>
+      )}
     </AuthLayout>
   );
 }
@@ -545,6 +554,293 @@ export function ResetPassword() {
                 </>
               ) : (
                 'Set new password'
+              )}
+            </button>
+          </form>
+        </>
+      )}
+    </AuthLayout>
+  );
+}
+
+// ---------------------------------------------------------------- activation (invitation link)
+
+/** Reads a one-time token from /path/:token, then takes it out of the address bar. */
+function usePathToken(base: string) {
+  const [token] = useState(() => decodeURIComponent(window.location.pathname.slice(base.length + 1).split('/')[0] ?? ''));
+  useEffect(() => {
+    if (token) window.history.replaceState(window.history.state, '', base);
+  }, [token, base]);
+  return token;
+}
+
+function PasswordMeter({ pw }: { pw: string }) {
+  const st = strength(pw);
+  const rules = [
+    { ok: pw.length >= 10, text: 'At least 10 characters' },
+    { ok: /[A-Za-z]/.test(pw) && /\d/.test(pw), text: 'Letters and at least one digit' },
+  ];
+  return (
+    <>
+      <div className="auth-meter" aria-live="polite">
+        <div className="auth-meter-bar" data-score={st.score}>
+          <span />
+          <span />
+          <span />
+          <span />
+        </div>
+        <span className="auth-meter-label">{st.label && `Strength: ${st.label}`}</span>
+      </div>
+      <ul className="auth-rules">
+        {rules.map((r) => (
+          <li key={r.text} className={r.ok ? 'ok' : ''}>
+            <CheckCircle2 size={14} aria-hidden="true" /> {r.text}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+const pwOk = (pw: string) => pw.length >= 10 && /[A-Za-z]/.test(pw) && /\d/.test(pw);
+const LINK_TITLE: Record<string, string> = { expired: 'Invitation expired', used: 'Account already activated', revoked: 'Invitation withdrawn', invalid: 'Link not valid' };
+
+export function ActivateAccount() {
+  const navigate = useNavigate();
+  const { branding } = useBranding();
+  const token = usePathToken('/activate-account');
+  const [check, setCheck] = useState<{ ok: boolean; fullName?: string; email?: string; expiresAt?: string; error?: string; reason?: string } | null>(null);
+  const [email, setEmail] = useState('');
+  const [pw, setPw] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [errors, setErrors] = useState<{ email?: string; password?: string; confirm?: string }>({});
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState('');
+
+  const fail = (e: unknown) => ({ ok: false, error: netError(e), reason: e instanceof ApiError ? String((e.data as { reason?: string } | undefined)?.reason ?? '') : '' });
+  useEffect(() => {
+    if (!token) {
+      setCheck({ ok: false, error: 'This page needs the link from your invitation email.', reason: 'invalid' });
+      return;
+    }
+    api<{ fullName: string; email: string; expiresAt: string }>('POST', '/auth/invite/check', { token })
+      .then((r) => setCheck({ ok: true, ...r }))
+      .catch((e) => setCheck(fail(e)));
+  }, [token]);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    const errs: typeof errors = {};
+    if (!EMAIL_RE.test(email.trim())) errs.email = 'Enter the email address the invitation was sent to.';
+    if (!pwOk(pw)) errs.password = 'Use at least 10 characters with letters and a digit.';
+    if (!confirm) errs.confirm = 'Type the password again.';
+    else if (confirm !== pw) errs.confirm = 'The two passwords are not the same.';
+    setErrors(errs);
+    setError('');
+    if (Object.keys(errs).length) return;
+    setBusy(true);
+    try {
+      const r = await api<{ username: string; email: string | null }>('POST', '/auth/invite/accept', { token, email: email.trim(), password: pw, confirm });
+      setDone(r.email ?? r.username);
+    } catch (err) {
+      const fields = err instanceof ApiError ? (err.fields as typeof errors | undefined) : undefined;
+      if (fields && (fields.email || fields.password || fields.confirm)) setErrors(fields);
+      else if (err instanceof ApiError && err.status === 410) setCheck(fail(err));
+      else setError(netError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthLayout>
+      {!check ? (
+        <div className="auth-loading" aria-busy="true">
+          <Spinner /> Checking your invitation…
+        </div>
+      ) : done ? (
+        <>
+          <div className="auth-done" aria-hidden="true">
+            <CheckCircle2 size={40} />
+          </div>
+          <h1 className="auth-title">Account activated</h1>
+          <p className="auth-sub">Welcome to {branding.appName}. Sign in with <b>{done}</b> and the password you just chose.</p>
+          <button type="button" className="auth-btn" onClick={() => navigate('/login', { replace: true, state: { username: done, activated: true } })}>
+            Go to sign in
+          </button>
+        </>
+      ) : !check.ok ? (
+        <>
+          <h1 className="auth-title">{LINK_TITLE[check.reason ?? ''] ?? 'Link not valid'}</h1>
+          <Notice tone={check.reason === 'used' ? 'info' : 'error'}>{check.error}</Notice>
+          {check.reason === 'used' ? (
+            <Link to="/login" className="auth-btn">
+              Go to sign in
+            </Link>
+          ) : (
+            <p className="auth-small">Ask your administrator to send you a new invitation. Each link works once and for a limited time.</p>
+          )}
+        </>
+      ) : (
+        <>
+          <h1 className="auth-title">Welcome, {check.fullName?.split(' ')[0]}</h1>
+          <p className="auth-sub">
+            You have been invited to {branding.appName} by {branding.companyName.replace(/\.$/, '')}. Confirm your email and choose a password to activate your account.
+          </p>
+          {check.expiresAt && <p className="auth-hint">This invitation is valid until {new Date(check.expiresAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}.</p>}
+          {error && <Notice tone="error">{error}</Notice>}
+          <form onSubmit={submit} noValidate>
+            <Field id="act-email" label="Your work email" icon={<Mail size={17} />} error={errors.email}>
+              <input id="act-email" type="email" autoComplete="username" autoFocus value={email} placeholder={check.email?.replace(/^(.).*(@.*)$/, '$1…$2')} aria-invalid={!!errors.email || undefined} onChange={(e) => (setEmail(e.target.value), errors.email && setErrors({ ...errors, email: undefined }))} />
+            </Field>
+            <Field id="new-password" label="Choose a password" icon={<KeyRound size={17} />} error={errors.password}>
+              <PasswordInput id="new-password" value={pw} autoComplete="new-password" invalid={!!errors.password} onChange={(v) => (setPw(v), errors.password && setErrors({ ...errors, password: undefined }))} />
+            </Field>
+            <PasswordMeter pw={pw} />
+            <Field id="confirm-password" label="Confirm password" icon={<KeyRound size={17} />} error={errors.confirm}>
+              <PasswordInput id="confirm-password" value={confirm} autoComplete="new-password" invalid={!!errors.confirm} onChange={(v) => (setConfirm(v), errors.confirm && setErrors({ ...errors, confirm: undefined }))} />
+            </Field>
+            <button type="submit" className="auth-btn" disabled={busy}>
+              {busy ? (
+                <>
+                  <Spinner /> Activating…
+                </>
+              ) : (
+                'Activate my account'
+              )}
+            </button>
+          </form>
+          <p className="auth-small">Your role is set by your administrator. Do not share this link.</p>
+        </>
+      )}
+    </AuthLayout>
+  );
+}
+
+// ---------------------------------------------------------------- email verification (sign-up)
+
+export function VerifyEmail() {
+  const token = usePathToken('/verify-email');
+  const [r, setR] = useState<{ ok: boolean; status?: string; message: string } | null>(null);
+  useEffect(() => {
+    if (!token) {
+      setR({ ok: false, message: 'This page needs the link from your verification email.' });
+      return;
+    }
+    api<{ status: string; message: string }>('POST', '/auth/verify-email', { token })
+      .then((x) => setR({ ok: true, ...x }))
+      .catch((e) => setR({ ok: false, message: netError(e) }));
+  }, [token]);
+  return (
+    <AuthLayout>
+      {!r ? (
+        <div className="auth-loading" aria-busy="true">
+          <Spinner /> Verifying your email…
+        </div>
+      ) : (
+        <>
+          {r.ok && (
+            <div className="auth-done" aria-hidden="true">
+              <CheckCircle2 size={40} />
+            </div>
+          )}
+          <h1 className="auth-title">{r.ok ? (r.status === 'Active' ? 'Email verified' : 'Waiting for approval') : 'Link not valid'}</h1>
+          <Notice tone={r.ok ? 'success' : 'error'}>{r.message}</Notice>
+          <Link to="/login" className="auth-btn">
+            Go to sign in
+          </Link>
+        </>
+      )}
+    </AuthLayout>
+  );
+}
+
+// ---------------------------------------------------------------- sign-up (only when opened)
+
+export function SignUp() {
+  const options = useOptions();
+  const { branding } = useBranding();
+  const [f, setF] = useState({ fullName: '', email: '', mobile: '', password: '', confirm: '' });
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState('');
+  const set = (k: keyof typeof f, v: string) => (setF({ ...f, [k]: v }), errors[k] && setErrors({ ...errors, [k]: '' }));
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    const errs: Record<string, string> = {};
+    if (f.fullName.trim().length < 2) errs.fullName = 'Enter your full name.';
+    if (!EMAIL_RE.test(f.email.trim())) errs.email = 'Enter a valid work email.';
+    if (!pwOk(f.password)) errs.password = 'Use at least 10 characters with letters and a digit.';
+    if (f.confirm !== f.password) errs.confirm = 'The two passwords are not the same.';
+    setErrors(errs);
+    setError('');
+    if (Object.values(errs).some(Boolean)) return;
+    setBusy(true);
+    try {
+      setDone((await api<{ message: string }>('POST', '/auth/signup', { ...f, email: f.email.trim() })).message);
+    } catch (err) {
+      if (err instanceof ApiError && Object.keys(err.fields ?? {}).length) setErrors(err.fields);
+      else setError(netError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <AuthLayout>
+      <Link to="/login" className="auth-back">
+        <ArrowLeft size={16} aria-hidden="true" /> Back to sign in
+      </Link>
+      {!options ? (
+        <div className="auth-loading" aria-busy="true">
+          <Spinner /> Loading…
+        </div>
+      ) : !options.signup ? (
+        <>
+          <h1 className="auth-title">Sign-up is not open</h1>
+          <Notice tone="info">Accounts for {branding.appName} are created by invitation. Contact your administrator to request access.</Notice>
+        </>
+      ) : done ? (
+        <>
+          <h1 className="auth-title">Check your email</h1>
+          <Notice tone="success">{done}</Notice>
+        </>
+      ) : (
+        <>
+          <h1 className="auth-title">Create your account</h1>
+          <p className="auth-sub">
+            For {branding.companyName} staff.{options.allowedDomains?.length ? ` Use your work email (${options.allowedDomains.map((d) => '@' + d).join(', ')}).` : ''}
+            {options.signupNeedsApproval ? ' An administrator approves new accounts before you can sign in.' : ''}
+          </p>
+          {error && <Notice tone="error">{error}</Notice>}
+          <form onSubmit={submit} noValidate>
+            <Field id="su-name" label="Full name" icon={<UserIcon size={17} />} error={errors.fullName}>
+              <input id="su-name" type="text" autoComplete="name" autoFocus value={f.fullName} onChange={(e) => set('fullName', e.target.value)} />
+            </Field>
+            <Field id="su-email" label="Work email" icon={<Mail size={17} />} error={errors.email}>
+              <input id="su-email" type="email" autoComplete="username" value={f.email} onChange={(e) => set('email', e.target.value)} />
+            </Field>
+            <Field id="su-mobile" label="Mobile (optional)" icon={<UserIcon size={17} />} error={errors.mobile}>
+              <input id="su-mobile" type="tel" autoComplete="tel" value={f.mobile} onChange={(e) => set('mobile', e.target.value)} />
+            </Field>
+            <Field id="new-password" label="Password" icon={<KeyRound size={17} />} error={errors.password}>
+              <PasswordInput id="new-password" value={f.password} autoComplete="new-password" invalid={!!errors.password} onChange={(v) => set('password', v)} />
+            </Field>
+            <PasswordMeter pw={f.password} />
+            <Field id="confirm-password" label="Confirm password" icon={<KeyRound size={17} />} error={errors.confirm}>
+              <PasswordInput id="confirm-password" value={f.confirm} autoComplete="new-password" invalid={!!errors.confirm} onChange={(v) => set('confirm', v)} />
+            </Field>
+            <button type="submit" className="auth-btn" disabled={busy}>
+              {busy ? (
+                <>
+                  <Spinner /> Creating…
+                </>
+              ) : (
+                'Create account'
               )}
             </button>
           </form>

@@ -39,7 +39,8 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     title: 'Users & access',
     links: [
-      { to: '/users', label: 'Users', hint: 'Logins, roles, active / inactive', doc: 'User' },
+      { to: '/users', label: 'Users', hint: 'Logins, roles, invitations, active / inactive', doc: 'User' },
+      { to: '/settings/user-access', label: 'User Access & Registration', hint: 'Invitation only or sign-up, default role, public address for testers', adminOnly: true },
     ],
   },
   {

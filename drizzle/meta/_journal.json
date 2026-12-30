@@ -372,6 +372,13 @@
       "when": 1798628911839,
       "tag": "0052_erp_employee_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1798631142329,
+      "tag": "0053_user_onboarding",
+      "breakpoints": true
     }
   ]
 }

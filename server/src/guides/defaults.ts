@@ -287,9 +287,9 @@ export const DEFAULT_GUIDES: Record<string, GuideContent> = {
   users: {
     module: 'Settings',
     title: 'User Management Guide',
-    summary: 'Staff logins and their roles.',
-    steps: ['Add a user with a username and temporary password.', 'Give roles: what the user can do comes from the roles.', 'Deactivate users who leave.'],
-    notes: ['Link engineers to their user so they see My Jobs.'],
+    summary: 'Staff logins, invitations and roles.',
+    steps: ['Click + New User, fill in the details and choose the role.', 'Send an activation invitation: the person opens the secure link and chooses their own password.', 'Watch the status (Invited → Active); resend or revoke invitations, deactivate users who leave.'],
+    notes: ['For engineers use Create / Invite Login Account on the Engineer 360° page.', 'Each invitation link works once and expires (72 hours by default).'],
   },
   permissions: {
     module: 'Settings',

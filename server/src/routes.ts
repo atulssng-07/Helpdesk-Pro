@@ -27,6 +27,7 @@ import { adjustClaim, claimsCsv, claimsForCompletedCall, decideClaims, getTravel
 import { fieldReadable, loadAccess } from './auth/permissions.js';
 import { can, canOnTicket, level, refuse, type Action, type Doctype } from './auth/permissions.js';
 import { assertAdminLeft, changeOwnPassword, createUser, listUsers, resetPassword, updateUser } from './users/users.service.js';
+import * as onb from './users/onboarding.service.js';
 import { createRole, deleteProfile, deleteRole, listProfiles, listRoles, saveProfile, updateRole } from './users/roles.service.js';
 import type { Config } from './config.js';
 import { customer360, customerTimeline } from './dashboards/customer360.js';
@@ -37,7 +38,7 @@ import { adminGuides, myGuides, navNames, resetPrefs, restoreGuide, saveGlobal, 
 import { createContact, makePrimary, removeContact, updateContact } from './customers/contacts.service.js';
 import { getCustomerWithContacts, listCustomers } from './customers/customers.service.js';
 import type { Db } from './db/client.js';
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, or, sql } from 'drizzle-orm';
 import { appSettings, engineers, roles, selectOptions, userRoles, users } from './db/schema.js';
 import { AMC_CONTRACT_TYPES, ASSET_CATEGORIES, ASSET_STATUSES, CUSTOMER_STATUSES, ENGINEER_STATUSES, PRIORITIES, SITE_STATUSES } from './db/schema.js';
 import { syncHolidays } from './sla/holiday-sync.js';
@@ -305,9 +306,10 @@ export function apiRoutes(
 
   // --- Login (open) -------------------------------------------------------
   // What the login screen may offer (only what the server really supports)
-  api.get('/auth/options', publicLimit, (_req, res) => {
+  api.get('/auth/options', publicLimit, async (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ passwordReset: resetAvailable(config.maps.publicUrl), signup: false, providers: [] as string[] });
+    const o = await onb.publicOptions(db, config.access);
+    res.json({ passwordReset: resetAvailable(config.maps.publicUrl), signup: o.signup, signupNeedsApproval: o.adminApproval, allowedDomains: o.allowedDomains, providers: [] as string[] });
   });
 
   api.post('/auth/login', rateLimit(40, 15 * 60_000), async (req, res) => {
@@ -322,7 +324,14 @@ export function apiRoutes(
       throw new HttpError(401, 'Username or password is wrong.');
     }
     clearFails(username);
-    if (result.status !== 'ok') throw new HttpError(403, 'This account is disabled. Contact your administrator.', undefined, { reason: 'disabled' });
+    if (result.status !== 'ok') {
+      // Told only after the right password: which step the account is waiting for
+      const [st] = await db.select({ s: users.accountStatus }).from(users).where(or(eq(users.username, username.trim().toLowerCase()), sql`lower(${users.email}) = ${username.trim().toLowerCase()}`)).limit(1);
+      if (st?.s === 'Unverified') throw new HttpError(403, 'Verify your email first: open the link we sent when you signed up.', undefined, { reason: 'unverified' });
+      if (st?.s === 'Pending Approval') throw new HttpError(403, 'Your account is waiting for an administrator to approve it.', undefined, { reason: 'approval' });
+      if (st?.s === 'Invited') throw new HttpError(403, 'Activate your account from the invitation email first.', undefined, { reason: 'invited' });
+      throw new HttpError(403, 'This account is disabled. Contact your administrator.', undefined, { reason: 'disabled' });
+    }
     const user = result.user;
     const access = await loadAccess(db, user);
     if (!access.roles.length) throw new HttpError(403, 'Your account is waiting for access: no role has been given yet. Ask an Admin to give you a role.', undefined, { reason: 'pending' });
@@ -349,6 +358,25 @@ export function apiRoutes(
   api.post('/auth/reset', rateLimit(10, 15 * 60_000), async (req, res) => {
     const b = (req.body ?? {}) as { token?: unknown; password?: unknown; confirm?: unknown };
     res.json(await doReset(db, b.token, b.password, b.confirm));
+  });
+
+  // Account activation (invitation), self-registration and email verification (open, rate-limited)
+  const onbDeps = async () => {
+    const br = await getBranding(db);
+    return { db, access: config.access, names: { appName: br.appName, companyName: br.companyName } };
+  };
+  api.post('/auth/invite/check', rateLimit(30, 15 * 60_000), async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await onb.checkInvitation(db, (req.body as { token?: unknown } | undefined)?.token));
+  });
+  api.post('/auth/invite/accept', rateLimit(10, 15 * 60_000), async (req, res) => {
+    res.json(await onb.acceptInvitation(db, (req.body ?? {}) as Record<string, unknown>, req.ip ?? ''));
+  });
+  api.post('/auth/signup', rateLimit(5, 60 * 60_000), async (req, res) => {
+    res.json(await onb.signUp(await onbDeps(), (req.body ?? {}) as Record<string, unknown>, req.ip ?? ''));
+  });
+  api.post('/auth/verify-email', rateLimit(20, 15 * 60_000), async (req, res) => {
+    res.json(await onb.verifyEmail(await onbDeps(), (req.body as { token?: unknown } | undefined)?.token, req.ip ?? ''));
   });
 
   api.post('/auth/logout', (req, res) => {
@@ -931,7 +959,77 @@ export function apiRoutes(
 
   // 1.13 Users (Admin only)
   api.get('/users', async (_req, res) => {
-    res.json(await listUsers(db));
+    const list = await listUsers(db);
+    const inv = await onb.invitationStates(db, list.map((u) => u.id));
+    res.json(list.map((u) => ({ ...u, invitation: inv.get(u.id) ?? null })));
+  });
+  // ---- Onboarding (account management) ----
+  const userAdmin = (req: Request) => {
+    if (!req.access!.isAdmin && !can(req.access!, 'User', 'write')) refuse(req.access!, 'User', 'write');
+  };
+  api.get('/users/summary', async (req, res) => {
+    userAdmin(req);
+    res.json({ ...(await onb.accountSummary(db)), access: onb.devAccess(config.access) });
+  });
+  api.get('/users/:userId/events', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.accountEvents(db, id(req, 'userId', 'User')));
+  });
+  api.post('/users/:userId/invite', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.sendInvitation(await onbDeps(), id(req, 'userId', 'User'), req.user!));
+  });
+  api.post('/users/:userId/activation-link', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.sendInvitation(await onbDeps(), id(req, 'userId', 'User'), req.user!, { copyOnly: true }));
+  });
+  api.post('/users/:userId/invite/revoke', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.revokeInvitation(db, id(req, 'userId', 'User'), req.user!));
+  });
+  api.post('/users/:userId/approve', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.approveUser(db, id(req, 'userId', 'User'), req.user!, req.body ?? {}));
+  });
+  api.post('/users/:userId/deactivate', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.setActive(db, id(req, 'userId', 'User'), false, req.user!));
+  });
+  api.post('/users/:userId/reactivate', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.setActive(db, id(req, 'userId', 'User'), true, req.user!));
+  });
+  api.post('/users/:userId/send-reset', async (req, res) => {
+    userAdmin(req);
+    const [u] = await db.select({ email: users.email, status: users.accountStatus }).from(users).where(eq(users.id, id(req, 'userId', 'User')));
+    if (!u?.email) throw new HttpError(409, 'The user has no email address.');
+    if (u.status !== 'Active') throw new HttpError(409, 'Password reset is for active accounts. Send the invitation instead.');
+    if (!resetAvailable(config.maps.publicUrl)) throw new HttpError(503, 'Password reset by email needs email (SMTP / Microsoft 365) and the public address.');
+    const br = await getBranding(db);
+    await requestReset(db, u.email, config.maps.publicUrl, { appName: br.appName, companyName: br.companyName }, req.ip ?? '');
+    await onb.event(db, id(req, 'userId', 'User'), 'password_reset_sent', `Sent to ${u.email}`, req.user!.id);
+    res.json({ ok: true, message: `A password reset link was sent to ${u.email} (valid 30 minutes).` });
+  });
+  api.get('/access-settings', async (req, res) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Admin only.');
+    const roleRows = await db.execute<{ id: number; name: string }>(sql`select id, name from roles where is_active order by name`);
+    res.json({ settings: await onb.getAccessSettings(db), roles: roleRows.rows, privileged: onb.PRIVILEGED_ROLES, dev: onb.devAccess(config.access) });
+  });
+  api.put('/access-settings', async (req, res) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Admin only.');
+    res.json(await onb.saveAccessSettings(db, req.body ?? {}, req.user!));
+  });
+  api.post('/access-settings/test', async (req, res) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Admin only.');
+    res.json(await onb.testAccess(config.access));
+  });
+  api.get('/engineers/:engineerId/account', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.engineerAccount(db, id(req, 'engineerId', 'Engineer')));
+  });
+  api.post('/engineers/:engineerId/account', async (req, res) => {
+    userAdmin(req);
+    res.json(await onb.createEngineerLogin(await onbDeps(), id(req, 'engineerId', 'Engineer'), req.body ?? {}, req.user!));
   });
   api.post('/users', async (req, res) => {
     const u = await createUser(db, req.body, req.user!);

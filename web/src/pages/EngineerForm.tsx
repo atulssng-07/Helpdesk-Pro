@@ -266,7 +266,14 @@ function EngineerFormInner() {
                   </option>
                 ))}
             </select>
-            <p className="hint">The login this engineer uses on the mobile app. One login per engineer.</p>
+            <p className="hint">
+              The login this engineer uses on the mobile app. One login per engineer.
+              {current && !current.userId && (
+                <>
+                  {' '}No login yet? Use <Link to={`/engineers/${current.id}/360`}>Create / Invite Login Account</Link> on the 360° page.
+                </>
+              )}
+            </p>
             {err('userId')}
           </div>
           <div className="field check" style={{ alignSelf: 'center' }}>

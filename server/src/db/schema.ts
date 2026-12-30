@@ -53,6 +53,17 @@ export const users = pgTable(
     lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
     // ERPNext-style: a role profile gives the user that profile's roles
     roleProfileId: integer('role_profile_id').references((): AnyPgColumn => roleProfiles.id, { onDelete: 'set null' }),
+    // ---- Onboarding ----
+    // Active | Invited (waiting for activation) | Unverified (signed up, email not verified)
+    // | Pending Approval (signed up, waiting for an Admin) | Inactive. Login needs Active (is_active mirrors it).
+    accountStatus: varchar('account_status', { length: 20 }).notNull().default('Active'),
+    accessType: varchar('access_type', { length: 30 }).notNull().default('Manual'), // Manual | Invitation | Self-registration
+    designation: varchar('designation', { length: 140 }).notNull().default(''),
+    department: varchar('department', { length: 140 }).notNull().default(''),
+    reportingManagerId: integer('reporting_manager_id').references((): AnyPgColumn => users.id, { onDelete: 'set null' }),
+    activatedAt: timestamp('activated_at', { withTimezone: true }),
+    emailVerifiedAt: timestamp('email_verified_at', { withTimezone: true }),
+    createdBy: integer('created_by').references((): AnyPgColumn => users.id, { onDelete: 'set null' }),
     ...timestamps,
   },
   (t) => [
@@ -2606,4 +2617,47 @@ export const erpAssignReviews = pgTable(
     uniqueIndex('erp_assign_reviews_open').on(t.ticketId).where(sql`${t.state} in ('proposed', 'review')`),
     index('erp_assign_reviews_state_idx').on(t.state, t.createdAt),
   ],
+);
+
+// ---------------------------------------------------------------------------------------------
+// Onboarding: account invitations / email verification links (only a SHA-256 hash of the token is
+// stored; single use; expiry) and the account audit trail.
+// ---------------------------------------------------------------------------------------------
+export const INVITATION_STATUSES = ['Draft', 'Sent', 'Pending Acceptance', 'Accepted', 'Expired', 'Revoked', 'Failed'] as const;
+export const userInvitations = pgTable(
+  'user_invitations',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    kind: varchar('kind', { length: 12 }).notNull().default('invite'), // invite | verify
+    email: varchar('email', { length: 140 }).notNull(), // the address it was meant for
+    tokenHash: varchar('token_hash', { length: 64 }).notNull().unique(),
+    status: varchar('status', { length: 20 }).notNull().default('Draft'),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    sentAt: timestamp('sent_at', { withTimezone: true }),
+    sentBy: integer('sent_by').references(() => users.id, { onDelete: 'set null' }),
+    delivery: varchar('delivery', { length: 12 }).notNull().default('email'), // email | link (copied by an Admin in development)
+    openedAt: timestamp('opened_at', { withTimezone: true }),
+    acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedBy: integer('revoked_by').references(() => users.id, { onDelete: 'set null' }),
+    failReason: text('fail_reason').notNull().default(''),
+    failedAttempts: integer('failed_attempts').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('user_invitations_user_idx').on(t.userId, t.createdAt)],
+);
+
+export const userAccountEvents = pgTable(
+  'user_account_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    userId: integer('user_id').references(() => users.id, { onDelete: 'cascade' }),
+    action: varchar('action', { length: 40 }).notNull(),
+    detail: text('detail').notNull().default(''),
+    byUser: integer('by_user').references(() => users.id, { onDelete: 'set null' }),
+    ip: varchar('ip', { length: 64 }).notNull().default(''),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('user_account_events_user_idx').on(t.userId, t.at), index('user_account_events_action_idx').on(t.action, t.at)],
 );
