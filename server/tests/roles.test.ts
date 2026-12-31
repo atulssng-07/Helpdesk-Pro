@@ -1,7 +1,9 @@
 /** 1.13 Roles and permissions (ERPNext style): roles, profiles, Role Permission Manager. */
 import { describe, expect, it } from 'vitest';
 import request from 'supertest';
-import { loggedIn, makeContact, makeCustomer, makeUser, testApp, ZONE } from './helpers.js';
+import { eq } from 'drizzle-orm';
+import { passwordResets } from '../src/db/schema.js';
+import { db, loggedIn, makeContact, makeCustomer, makeUser, pool, testApp, ZONE } from './helpers.js';
 
 async function setup() {
   const { app } = testApp();
@@ -182,9 +184,34 @@ describe('users screen', () => {
     expect((await admin.put(`/api/users/${coord.user.id}`, { ...body, email: 'c@x.in', roleIds: [roleId('Service Coordinator')] }).expect(422)).body.fields.engineerId).toMatch(/already linked/);
 
     await admin.post(`/api/users/${eng.user.id}/password`, { password: 'short' }).expect(422);
-    await admin.post(`/api/users/${eng.user.id}/password`, { password: 'new-pass-2026' }).expect(200);
+    await pool.query('create table "session" (sid varchar not null primary key, sess json not null, expire timestamp(6) not null)');
+    try {
+      const expiry = new Date(Date.now() + 60_000);
+      await pool.query('insert into "session" (sid, sess, expire) values ($1, $2, $3), ($4, $5, $6)', [
+        'target-session', JSON.stringify({ userId: eng.user.id }), expiry,
+        'other-session', JSON.stringify({ userId: coord.user.id }), expiry,
+      ]);
+      const [reset] = await db.insert(passwordResets).values({
+        userId: eng.user.id,
+        tokenHash: 'a'.repeat(64),
+        expiresAt: expiry,
+      }).returning();
+      await admin.post(`/api/users/${eng.user.id}/password`, { password: 'new-pass-2026' }).expect(200);
+      expect((await db.select().from(passwordResets).where(eq(passwordResets.id, reset!.id)))[0]!.usedAt).toBeInstanceOf(Date);
+      expect((await pool.query('select sid from "session" order by sid')).rows).toEqual([{ sid: 'other-session' }]);
+    } finally {
+      await pool.query('drop table "session"');
+    }
     expect((await login('rahul@x.in', 'new-pass-2026')).status).toBe(200);
     expect((await coord.post('/api/auth/password', { currentPassword: 'wrong', newPassword: 'another-pass-9' }).expect(422)).body.fields.currentPassword).toBeDefined();
     await coord.post('/api/auth/password', { currentPassword: 'test-pass-123', newPassword: 'another-pass-9' }).expect(200);
+  });
+
+  it('only Admins can reset another user’s password, even with User write permission', async () => {
+    const { admin, app, roleId } = await setup();
+    await admin.put('/api/permissions', { roleId: roleId('Manager'), doctype: 'User', actions: ['read', 'write'] }).expect(200);
+    await makeUser('manager', 'test-pass-123', true, 'Manager');
+    const manager = await loggedIn(app, 'manager');
+    await manager.post('/api/users/1/password', { password: 'manager-reset-123' }).expect(403);
   });
 });

@@ -1104,7 +1104,7 @@ type Settings = {
   keepDays: number;
   livePollMin: number;
 };
-type SettingsResp = { settings: Settings; pushUrl: string; pushKeySet: boolean; erpnextConfigured: boolean; lastSync: Record<string, unknown> | null; lystlocApi: { configured: boolean; url: string }; canEdit: boolean };
+type SettingsResp = { settings: Settings; pushUrl: string | null; pushKeySet: boolean; erpnextConfigured: boolean; lastSync: Record<string, unknown> | null; lystlocApi: { configured: boolean; url: string }; canEdit: boolean };
 const ALL_STATUSES = ['Pending Assignment', 'Scheduled', 'In Progress', 'Reschedule Required', 'Awaiting Material', 'Awaiting Approval', 'Completed'];
 
 export function PerformanceSettings() {
@@ -1201,7 +1201,7 @@ export function PerformanceSettings() {
         </div>
         <div className="integration-status small">
           <div>
-            <b>Push address:</b> <code>{resp.pushUrl}</code> · header <code>X-Api-Key</code> {resp.pushKeySet ? <span className="tone-good">(key set in .env)</span> : <span className="tone-warn">(set LOCATION_API_KEY in .env to turn it on)</span>}
+            <b>Push address:</b> <code>{resp.pushUrl ?? 'Set PUBLIC_URL in .env to configure'}</code> · header <code>X-Api-Key</code> {resp.pushKeySet ? <span className="tone-good">(key set in .env)</span> : <span className="tone-warn">(set LOCATION_API_KEY in .env to turn it on)</span>}
           </div>
           <div>
             <b>ERPNext:</b> {resp.erpnextConfigured ? <span className="tone-good">connected</span> : <span className="tone-warn">not set up</span>}

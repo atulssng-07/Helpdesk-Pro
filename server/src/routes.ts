@@ -245,8 +245,11 @@ export function apiRoutes(
   const api = Router();
   configureFeedback(config.sessionSecret);
   const mapsDeps = { db, config, routingFetch };
-  // Links sent to customers: PUBLIC_URL, else the address this request came to
-  const baseUrl = (req: Request) => config.maps.publicUrl || `${req.protocol}://${req.get('host')}`;
+  // Links sent to customers must use an administrator-configured public address, never the request Host.
+  const baseUrl = () => {
+    if (!config.maps.publicUrl) throw new HttpError(503, 'Generating customer links needs PUBLIC_URL or APP_URL in the server environment.');
+    return config.maps.publicUrl;
+  };
 
   // --- Public links (no login): customer shares site location / tracks the engineer ---------
   const publicLimit = rateLimit(120, 10 * 60_000);
@@ -1144,6 +1147,7 @@ export function apiRoutes(
   });
 
   api.post('/users/:userId/password', async (req, res) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Only an Admin can reset another user’s password.');
     await resetPassword(db, id(req, 'userId', 'User'), req.body);
     res.json({ ok: true });
   });
@@ -1975,7 +1979,7 @@ export function apiRoutes(
     res.json(await initialConfirm(woDeps(), req.user!.id, from));
   });
   // Customer Feedback portal: the work order's feedback request
-  const fb = (req: Request) => ({ userId: req.user!.id, access: req.access!, secret: config.sessionSecret, baseUrl: baseUrl(req), timezone: config.timezone });
+  const fb = (req: Request) => ({ userId: req.user!.id, access: req.access!, secret: config.sessionSecret, baseUrl: baseUrl(), timezone: config.timezone });
   api.get('/tickets/:ticketId/feedback-request', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(await ticketFeedback(db, Number(req.params.ticketId), fb(req)));
@@ -2053,7 +2057,7 @@ export function apiRoutes(
   // WhatsApp: numbers + ready messages; and a timeline line once sent
   api.get('/tickets/:ticketId/whatsapp', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(await whatsappInfo(db, tid(req), baseUrl(req), viewer(req)));
+    res.json(await whatsappInfo(db, tid(req), baseUrl(), viewer(req)));
   });
   api.post('/tickets/:ticketId/whatsapp', async (req, res) => {
     res.status(201).json(await logWhatsApp(db, tid(req), req.body, viewer(req)));
@@ -2369,7 +2373,7 @@ export function apiRoutes(
     const [last] = await db.select().from(appSettings).where(eq(appSettings.key, 'perf_last_checkin_sync')).limit(1);
     res.json({
       settings: await getPerfSettings(db),
-      pushUrl: `${baseUrl(req)}/api/integrations/lystloc/events`,
+      pushUrl: config.maps.publicUrl ? `${config.maps.publicUrl}/api/integrations/lystloc/events` : null,
       pushKeySet: !!config.maps.locationApiKey,
       erpnextConfigured: !!(config.erpnext.url && config.erpnext.apiKey),
       lastSync: last ? JSON.parse(last.value) : null,
@@ -2515,13 +2519,13 @@ export function apiRoutes(
   api.get('/calls/:callId/track-link', async (req, res) => {
     const c = await getCall(db, callIdOf(req));
     if (!(await canOnCall(db, ctx(req), c, 'read'))) throw new HttpError(404, 'Service call not found.');
-    res.json(await trackShare(db, c.id, baseUrl(req)));
+    res.json(await trackShare(db, c.id, baseUrl()));
   });
   api.post('/calls/:callId/track-link/reset', async (req, res) => {
     const c = await getCall(db, callIdOf(req));
     if (!(await canOnCall(db, ctx(req), c, 'write'))) refuse(req.access!, 'Service Call', 'write');
     await resetTrackToken(db, c.id);
-    res.json(await trackShare(db, c.id, baseUrl(req)));
+    res.json(await trackShare(db, c.id, baseUrl()));
   });
   api.post('/my/locations', rateLimit(240, 60 * 60_000, (req) => `u${req.user!.id}`), async (req, res) => {
     res.json(await recordMyLocations(db, req.body, { userId: req.user!.id }));
@@ -2538,7 +2542,7 @@ export function apiRoutes(
     res.json(point);
   });
   api.post('/customers/:customerId/sites/:siteId/location-request', async (req, res) => {
-    res.json(await createLocationRequest(db, Number(req.params.customerId), Number(req.params.siteId), req.user!.id, baseUrl(req)));
+    res.json(await createLocationRequest(db, Number(req.params.customerId), Number(req.params.siteId), req.user!.id, baseUrl()));
   });
   api.post('/sites/:siteId/location/device', async (req, res) => {
     res.json(await saveLocationFromDevice(db, Number(req.params.siteId), req.body, { userId: req.user!.id, access: req.access! }));

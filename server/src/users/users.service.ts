@@ -14,7 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../db/client.js';
-import { ADMIN_ROLE, engineers, roleProfileRoles, roleProfiles, roles, userRoles, users, type User } from '../db/schema.js';
+import { ADMIN_ROLE, engineers, passwordResets, roleProfileRoles, roleProfiles, roles, userRoles, users, type User } from '../db/schema.js';
 import { hashPassword } from '../auth/auth.js';
 import { HttpError, invalid, notFound } from '../lib/errors.js';
 import { isValidMobile, normalizePhone } from '../lib/phone.js';
@@ -224,7 +224,16 @@ export async function resetPassword(db: Db, id: number, raw: unknown) {
   const password = String((raw as { password?: unknown })?.password ?? '');
   const problem = passwordProblem(password);
   if (problem) throw invalid({ password: problem });
-  await db.update(users).set({ passwordHash: await hashPassword(password), updatedAt: new Date() }).where(eq(users.id, id));
+  const passwordHash = await hashPassword(password);
+  await db.transaction(async (tx) => {
+    const now = new Date();
+    await tx.update(users).set({ passwordHash, updatedAt: now }).where(eq(users.id, id));
+    await tx.update(passwordResets).set({ usedAt: now }).where(and(eq(passwordResets.userId, id), isNull(passwordResets.usedAt)));
+    const sessionStore = await tx.execute(sql`select to_regclass('public.session') is not null as available`);
+    if (sessionStore.rows[0]?.available === true) {
+      await tx.execute(sql`delete from "session" where sess->>'userId' = ${String(id)}`);
+    }
+  });
 }
 
 /** A user changes their own password; the current one is checked first. */

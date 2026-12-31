@@ -14,8 +14,8 @@ const workday = (n: number) => {
   }
 };
 
-async function setup() {
-  const { app } = testApp();
+async function setup(env: Record<string, string> = { PUBLIC_URL: 'https://helpdesk.test' }) {
+  const { app } = testApp(env);
   const coord = await loggedIn(app);
   const customer = await makeCustomer({ customerName: 'Woodstock School' });
   const contact = await makeContact(customer.id, { contactName: 'Rakesh Kumar', mobile: '9876500001' });
@@ -72,6 +72,7 @@ describe('customer feedback portal', () => {
     await resolve();
     const fb = (await coord.get(`/api/tickets/${ticket.id}/feedback-request`).expect(200)).body;
     expect(fb.status).toBe('Link Generated'); // made automatically
+    expect(fb.link).toMatch(/^https:\/\/helpdesk\.test\/feedback\//);
     expect(fb.current).toMatchObject({ contactName: 'Rakesh Kumar', engineerName: 'Rahul Negi', whatsappTo: '9876511111' });
     expect(fb.link).toMatch(/\/feedback\/[A-Za-z0-9_-]{30,}$/);
     expect(fb.message).toContain(`Our service team has completed Work Order ${ticket.ticketNo} for Woodstock School.`);
@@ -122,6 +123,11 @@ describe('customer feedback portal', () => {
     const csv = (await coord.get('/api/feedback/export.csv').expect(200)).text;
     expect(csv.split('\r\n')[0]).toContain('Feedback ID,Work Order,Customer');
     expect(csv).toContain('Partially resolved');
+  });
+
+  it('refuses to create customer links from an untrusted Host header without PUBLIC_URL', async () => {
+    const { coord, call } = await setup({});
+    await coord.get(`/api/calls/${call.id}/track-link`).set('Host', 'evil.example').expect(503);
   });
 
   it('replace link (old stops working), expiry, staff entry closes the link, reopen keeps history, permissions', async () => {
