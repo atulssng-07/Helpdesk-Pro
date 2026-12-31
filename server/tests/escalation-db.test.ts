@@ -45,7 +45,7 @@ describe('Escalation Matrix Phase 2 — database, RBAC, rules & assignment track
 
   it('applies migration 0051 cleanly, creates all 6 tables, preserves Runo tables, and grants zero auto permissions', async () => {
     const migrations = await pool.query('select count(*)::int as count from drizzle.__drizzle_migrations');
-    expect(migrations.rows[0]?.count).toBe(57);
+    expect(migrations.rows[0]?.count).toBe(59);
 
     const runo = await pool.query(`select tablename from pg_tables where schemaname = 'public' and tablename like 'runo_%' order by tablename`);
     expect(runo.rows).toHaveLength(10);

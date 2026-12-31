@@ -19,6 +19,7 @@ import type { RoutingFetch } from './maps/routing.js';
 import { configureMail, type MailSender } from './communications/comms.service.js';
 import { configureEmailKey } from './email/crypto.js';
 import { setMailDb } from './email/runtime.js';
+import { setVisitorKey } from './gps/links.service.js';
 
 export type AppDeps = {
   db: Db;
@@ -38,6 +39,7 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
   configurePush(config.vapid, pushSender);
   // Email: SMTP from .env, or a fake in tests
   configureEmailKey(config.emailKey);
+  setVisitorKey(config.sessionSecret);
   configureMail(config.mail, mailSender);
   setMailDb(db);
   // Error Log: write in the background to this database; mask configured secrets in every entry
@@ -48,7 +50,8 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
   if (config.trustProxy) app.set('trust proxy', 1);
   // Map tiles (OpenStreetMap) need the site address in the Referer header, else they show "Access blocked"
   // gzip text answers (scripts, styles, JSON): the first load is about 70% smaller
-  app.use(compression({ threshold: 1024 }));
+  // No compression for the live stream (Server-Sent Events must reach the browser at once)
+  app.use(compression({ threshold: 1024, filter: (req, res) => req.path !== '/api/live/stream' && compression.filter(req, res) }));
   app.use((_req, res, next) => {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();

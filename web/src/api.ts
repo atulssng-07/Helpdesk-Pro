@@ -769,7 +769,7 @@ export const shortDay = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDa
 // ---- Maps, tracking, travel allowance ------------------------------------------
 
 export type LatLngT = { lat: number; lng: number };
-export type ShareLink = { url: string; message: string; whatsappUrl: string; contactName: string | null; contactMobile: string | null; expiresAt?: string; whatsappNumberValid?: boolean };
+export type ShareLink = { url: string; message: string; whatsappUrl: string; contactName: string | null; contactMobile: string | null; expiresAt?: string; whatsappNumberValid?: boolean; share?: { shareStatus: string; preparedAt?: string | null; sharedAt?: string | null; sharedVia?: string; sharedByName?: string | null } | null };
 
 export type JobMap = {
   engineerId: number;
@@ -799,10 +799,13 @@ export type LiveEngineer = {
   attendance: { status: 'Present' | 'Checked out' | 'Absent'; firstIn: string | null; lastOut: string | null } | null;
   ageMinutes: number | null;
   state: 'on the way' | 'at site' | 'live' | 'recent' | 'no signal';
+  /** GPS signal: Live | Delayed | Offline | No GPS from phone | Tracking stopped | Tracking error */
+  signal?: string;
+  tracking?: boolean;
   current: { callId: number; callNo: string; siteName: string; city: string; straightKmToSite: number | null } | null;
   jobsToday: { callId: number; callNo: string; status: string; slot: string; siteName: string; onTheWayAt: string | null; reachedAt: string | null }[];
 };
-export type LiveBoard = { today: string; engineers: LiveEngineer[]; sites: { id: number; name: string; city: string; customerName: string; lat: number; lng: number; calls: string[] }[]; noLocationJobs: string[] };
+export type LiveBoard = { today: string; engineers: LiveEngineer[]; sites: { id: number; name: string; city: string; customerName: string; lat: number; lng: number; calls: string[] }[]; noLocationJobs: string[]; staleMinutes?: number; scope?: string };
 export type Trail = { points: { lat: number; lng: number; at: string; accuracyM: number | null; source: string; speedKmh: number | null }[]; gpsKm: number };
 
 export type TravelSettings = { officeLabel: string; office: LatLngT | null; ratePerKm: number; officePhone: string };

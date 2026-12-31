@@ -31,6 +31,10 @@ import { assertAdminLeft, changeOwnPassword, createUser, listUsers, resetPasswor
 import * as onb from './users/onboarding.service.js';
 import * as emailAcc from './email/accounts.service.js';
 import * as gps from './gps/gps.service.js';
+import * as teams from './gps/scope.js';
+import * as liveEvents from './gps/live-events.js';
+import * as travelReports from './gps/reports.service.js';
+import { captureError } from './errors/capture.js';
 import { TESTS as TEST_KEYS } from './email/diagnostics.js';
 import { createRole, deleteProfile, deleteRole, listProfiles, listRoles, saveProfile, updateRole } from './users/roles.service.js';
 import type { Config } from './config.js';
@@ -292,7 +296,7 @@ export function apiRoutes(
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.json(config.tiles);
   });
-  api.get('/public/track/:token', publicLimit, async (req, res) => {
+  api.get('/public/track/:token', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(await publicTrack(mapsDeps, String(req.params.token), { ip: req.ip ?? '', ua: req.get('user-agent') ?? '' }));
   });
@@ -2575,14 +2579,67 @@ export function apiRoutes(
     if (!(await canOnCall(db, ctx(req), c, 'write'))) refuse(req.access!, 'Service Call', 'write');
     res.json({ revoked: await links.revokeLink(db, c.id, req.user!.id, String((req.body as { reason?: unknown } | undefined)?.reason ?? 'Revoked by the office')) });
   });
+  api.post('/calls/:callId/track-link/prepare', async (req, res) => {
+    const c = await getCall(db, callIdOf(req));
+    if (!(await canOnCall(db, ctx(req), c, 'read'))) throw new HttpError(404, 'Service call not found.');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await links.prepareShare(db, c.id, baseUrl(), req.user!.id));
+  });
   api.post('/calls/:callId/track-link/shared', async (req, res) => {
     const c = await getCall(db, callIdOf(req));
     if (!(await canOnCall(db, ctx(req), c, 'read'))) throw new HttpError(404, 'Service call not found.');
-    await links.markShared(db, c.id, String((req.body as { via?: unknown } | undefined)?.via ?? 'WhatsApp'));
-    res.json({ ok: true });
+    res.json(await links.setShareStatus(db, c.id, 'Shared', String((req.body as { via?: unknown } | undefined)?.via ?? 'WhatsApp'), req.user!.id));
   });
-  api.get('/live/gps/links', async (req, res) => res.json(await links.listLinks(db, req.query as Record<string, unknown>)));
-  api.get('/live/gps/links/:linkId/access', async (req, res) => res.json(await links.linkAccess(db, id(req, 'linkId', 'Link'))));
+  api.post('/calls/:callId/track-link/share-cancel', async (req, res) => {
+    const c = await getCall(db, callIdOf(req));
+    if (!(await canOnCall(db, ctx(req), c, 'read'))) throw new HttpError(404, 'Service call not found.');
+    res.json(await links.setShareStatus(db, c.id, 'Cancelled', '', req.user!.id));
+  });
+  api.get('/live/gps/links', async (req, res) => res.json(await links.listLinks(db, req.query as Record<string, unknown>, await scopeOf(req))));
+  api.get('/live/gps/link-access', async (req, res) => res.json(await links.accessLog(db, req.query as Record<string, unknown>, await scopeOf(req))));
+  api.get('/live/gps/links/:linkId/access', async (req, res) => res.json(await links.linkAccess(db, id(req, 'linkId', 'Link'), await scopeOf(req))));
+  // Distance & travel reports (same team scope as the map; exports use the same filters)
+  const repNames = async (q: Record<string, unknown>) => {
+    const names: Record<string, string> = {};
+    if (Number(q.engineerId)) names.engineer = (await db.select({ n: engineers.engineerName }).from(engineers).where(eq(engineers.id, Number(q.engineerId))))[0]?.n ?? '';
+    if (Number(q.customerId)) names.customer = (await db.execute<{ n: string }>(sql`select customer_name as n from customers where id = ${Number(q.customerId)}`)).rows[0]?.n ?? '';
+    if (Number(q.teamId)) names.team = (await db.execute<{ n: string }>(sql`select name as n from tracking_teams where id = ${Number(q.teamId)}`)).rows[0]?.n ?? '';
+    return names;
+  };
+  api.get('/live/gps/reports/:kind', async (req, res) => {
+    const kind = String(req.params.kind) as travelReports.ReportKind;
+    const q = req.query as Record<string, unknown>;
+    const rep = await travelReports.buildReport(db, kind, q, await scopeOf(req));
+    const line = travelReports.filtersText(rep.filters, await repNames(q));
+    const fmt = String(q.format ?? 'json');
+    const file = `${rep.title.replace(/[^A-Za-z0-9]+/g, '-')}-${rep.filters.from}-to-${rep.filters.to}`;
+    const by = req.user!.fullName || req.user!.username;
+    try {
+      if (fmt === 'xlsx') {
+        const buf = await travelReports.reportXlsx(db, rep, by, line);
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        res.setHeader('Content-Disposition', `attachment; filename="${file}.xlsx"`);
+        return void res.send(buf);
+      }
+      if (fmt === 'pdf') {
+        const buf = await travelReports.reportPdf(db, rep, by, line);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${file}.pdf"`);
+        return void res.send(buf);
+      }
+    } catch (e) {
+      captureError({ title: `${fmt === 'pdf' ? 'PDF' : 'Excel'} export failed: ${rep.title}`, message: 'The travel report could not be exported. Try a shorter date range.', category: 'System', severity: 'Medium', source: 'Backend', module: 'Live Location', userId: req.user!.id, operation: `Export ${rep.title}`, technical: e instanceof Error ? e.message : String(e) });
+      throw new HttpError(500, 'The export failed. Try a shorter date range.');
+    }
+    res.json({ ...rep, filterLine: line });
+  });
+  // Teams (who a team-only manager may see)
+  api.get('/live/gps/teams', async (req, res) => (gpsAdmin(req), res.json(await teams.listTeams(db))));
+  api.post('/live/gps/teams', async (req, res) => (gpsAdmin(req), res.status(201).json(await teams.saveTeam(db, null, req.body, req.user!))));
+  api.post('/live/gps/teams/from-erpnext', async (req, res) => (gpsAdmin(req), res.json(await teams.teamsFromErpnext(db, req.user!))));
+  api.put('/live/gps/teams/:teamId', async (req, res) => (gpsAdmin(req), res.json(await teams.saveTeam(db, id(req, 'teamId', 'Team'), req.body, req.user!))));
+  api.post('/live/gps/teams/:teamId/members', async (req, res) => (gpsAdmin(req), res.json(await teams.assignEngineer(db, id(req, 'teamId', 'Team'), Number((req.body as { engineerId?: unknown } | undefined)?.engineerId), req.user!))));
+  api.delete('/live/gps/teams/:teamId/members/:engId', async (req, res) => (gpsAdmin(req), res.json(await teams.removeEngineer(db, id(req, 'teamId', 'Team'), id(req, 'engId', 'Engineer'), req.user!))));
   api.post('/my/locations', rateLimit(240, 60 * 60_000, (req) => `u${req.user!.id}`), async (req, res) => {
     res.json(await recordMyLocations(db, req.body, { userId: req.user!.id }));
   });
@@ -2608,10 +2665,15 @@ export function apiRoutes(
   const gpsAdmin = (req: Request) => {
     if (!req.access!.isAdmin) throw new HttpError(403, 'Only an Admin can change GPS devices and tracking settings.');
   };
-  api.get('/live/gps/summary', async (_req, res) => res.json(await gps.trackingSummary(db)));
-  api.get('/live/gps/devices', async (_req, res) => res.json(await gps.listDevices(db, (await gps.getGpsSettings(db)).staleMinutes)));
+  const scopeOf = (req: Request) => teams.trackingScope(db, req.user!, req.access!);
+  api.get('/live/gps/summary', async (req, res) => res.json(await gps.trackingSummary(db, await scopeOf(req))));
+  api.get('/live/gps/devices', async (req, res) => res.json(await gps.listDevices(db, (await gps.getGpsSettings(db)).staleMinutes, await scopeOf(req))));
   api.post('/live/gps/devices', async (req, res) => (gpsAdmin(req), res.status(201).json({ ...(await gps.registerDevice(db, req.body, req.user!)), serverUrl: config.maps.publicUrl ? `${config.maps.publicUrl}/api/integrations/traccar` : null })));
-  api.get('/live/gps/devices/:devId', async (req, res) => res.json(await gps.deviceDetail(db, id(req, 'devId', 'Device'))));
+  api.get('/live/gps/devices/:devId', async (req, res) => {
+    const d = await gps.deviceDetail(db, id(req, 'devId', 'Device'));
+    teams.assertEngineer(await scopeOf(req), d.device.engineerId, req.user!.id, 'Device');
+    res.json(d);
+  });
   api.post('/live/gps/devices/:devId/replace', async (req, res) => {
     gpsAdmin(req);
     const d = await gps.deviceDetail(db, id(req, 'devId', 'Device'));
@@ -2619,8 +2681,8 @@ export function apiRoutes(
   });
   api.post('/live/gps/devices/:devId/disable', async (req, res) => (gpsAdmin(req), res.json(await gps.setDeviceStatus(db, id(req, 'devId', 'Device'), 'disable', req.user!, String((req.body as { reason?: unknown } | undefined)?.reason ?? '')))));
   api.post('/live/gps/devices/:devId/enable', async (req, res) => (gpsAdmin(req), res.json(await gps.setDeviceStatus(db, id(req, 'devId', 'Device'), 'enable', req.user!))));
-  api.get('/live/gps/sessions', async (req, res) => res.json(await gps.listSessions(db, req.query as Record<string, unknown>)));
-  api.get('/live/gps/sessions/:sessId', async (req, res) => res.json(await gps.sessionDetail(db, id(req, 'sessId', 'Tracking session'))));
+  api.get('/live/gps/sessions', async (req, res) => res.json(await gps.listSessions(db, req.query as Record<string, unknown>, await scopeOf(req))));
+  api.get('/live/gps/sessions/:sessId', async (req, res) => res.json(await gps.sessionDetail(db, id(req, 'sessId', 'Tracking session'), await scopeOf(req))));
   api.get('/live/gps/settings', async (_req, res) => res.json({ settings: await gps.getGpsSettings(db), serverUrl: config.maps.publicUrl ? `${config.maps.publicUrl}/api/integrations/traccar` : null }));
   api.put('/live/gps/settings', async (req, res) => (gpsAdmin(req), res.json(await gps.saveGpsSettings(db, req.body))));
   api.get('/my/gps-status', async (req, res) => {
@@ -2631,9 +2693,35 @@ export function apiRoutes(
   // Live map (coordinator)
   api.get('/live/engineers', async (req, res) => {
     const zoneId = Number(req.query.zoneId) || undefined;
-    res.json(await liveBoard(db, config.timezone, zoneId));
+    const sc = await scopeOf(req);
+    res.json({ ...(await liveBoard(db, config.timezone, zoneId, sc.kind === 'all' ? undefined : sc.engineerIds)), scope: sc.kind });
+  });
+  // Real-time: Server-Sent Events, filtered by the viewer's scope (polling stays as the fallback)
+  api.get('/live/stream', async (req, res) => {
+    let scope = await scopeOf(req);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    res.write(`retry: 5000\nevent: hello\ndata: ${JSON.stringify({ scope: scope.kind })}\n\n`);
+    const pending = new Map<number, ReturnType<typeof setTimeout>>();
+    const send = async (engineerId: number, kind: string) => {
+      const [e] = await db.select({ id: engineers.id, lat: engineers.lastLatitude, lng: engineers.lastLongitude, accuracyM: engineers.lastAccuracyM, speedKmh: engineers.lastSpeedKmh, seenAt: engineers.lastSeenAt, source: engineers.lastSource }).from(engineers).where(eq(engineers.id, engineerId));
+      if (e) res.write(`event: ${kind}\ndata: ${JSON.stringify(e)}\n\n`);
+    };
+    const off = liveEvents.onLive((ev) => {
+      if (scope.kind !== 'all' && !scope.engineerIds.includes(ev.engineerId)) return; // never to unauthorised viewers
+      clearTimeout(pending.get(ev.engineerId));
+      pending.set(ev.engineerId, setTimeout(() => void send(ev.engineerId, ev.kind).catch(() => undefined), 300)); // collapse bursts
+    });
+    const beat = setInterval(() => res.write(': keep-alive\n\n'), 25_000);
+    const rescope = setInterval(() => void scopeOf(req).then((s2) => (scope = s2)).catch(() => undefined), 5 * 60_000);
+    req.on('close', () => {
+      off();
+      clearInterval(beat);
+      clearInterval(rescope);
+      for (const t of pending.values()) clearTimeout(t);
+    });
   });
   api.get('/live/engineers/:engineerId/trail', async (req, res) => {
+    teams.assertEngineer(await scopeOf(req), Number(req.params.engineerId), req.user!.id, 'GPS trail');
     res.json(await trail(db, Number(req.params.engineerId), String(req.query.date ?? today()), config.timezone));
   });
 

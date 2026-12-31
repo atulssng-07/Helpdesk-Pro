@@ -4,10 +4,11 @@ import { Link, useParams, useSearchParams } from 'react-router';
 import { api, ApiError, formatDateTime } from '../../api';
 import { useAuth } from '../../App';
 import { PageActions } from '../../components/PageNav';
+import { useBranding } from '../../branding';
 import { ago, MapView, type MapLine, type MapMarker } from '../../components/maps';
 
 type Summary = { devices: number; online: number; pending: number; active: number; arrived: number; stale: number; today: number; km_today: number; settings: Settings };
-type Settings = { enabled: boolean; onlyDuringVisit: boolean; maxAccuracyM: number; maxSpeedKmh: number; minMoveM: number; staleMinutes: number; abandonHours: number; arrivalDetection: boolean; requireDevice: boolean; linkExpiryHours: number; showEngineerName: boolean; showDistance: boolean; showEta: boolean; showOfficePhone: boolean };
+type Settings = { enabled: boolean; onlyDuringVisit: boolean; maxAccuracyM: number; maxSpeedKmh: number; minMoveM: number; staleMinutes: number; abandonHours: number; arrivalDetection: boolean; requireDevice: boolean; linkExpiryHours: number; showEngineerName: boolean; showDistance: boolean; showEta: boolean; showOfficePhone: boolean; linkEndPolicy: 'expire' | 'revoke'; teamScopedRoles: string[] };
 type Device = {
   id: number; engineerId: number; engineerName: string; employeeId: string | null; deviceName: string; identifierHint: string; platform: string; model: string; mobile: string; status: string; remarks: string;
   registeredAt: string; registeredByName: string | null; verifiedAt: string | null; lastOnlineAt: string | null; lastPositionAt: string | null; lastAccuracyM: number | null; lastBatteryPct: number | null; lastCharging: boolean | null; messagesToday: number; connection: string;
@@ -567,6 +568,14 @@ export function TrackingSettings() {
         </div>
       </section>
       <section className="card">
+        <h2 className="section-title">Who sees which engineers</h2>
+        <div className="field">
+          <label htmlFor="ts-roles">Team-only roles</label>
+          <input id="ts-roles" value={s.teamScopedRoles.join(', ')} disabled={ro} onChange={(e) => setS({ ...s, teamScopedRoles: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} />
+          <p className="hint">Users with these roles see only engineers in teams they manage (Live Tracking → Teams). Admin and Director always see everyone; other roles with Live Location see everyone.</p>
+        </div>
+      </section>
+      <section className="card">
         <h2 className="section-title">Customer tracking link</h2>
         <div className="ua-grid">
           {chk('showEngineerName', 'Show the engineer’s name')}
@@ -575,8 +584,14 @@ export function TrackingSettings() {
           {chk('showOfficePhone', 'Show “Call Dreamzcraft” button')}
         </div>
         <div className="field-row">
-          {numF('linkExpiryHours', 'Link stops after the visit ends', 'hours')}
-          <div className="field" />
+          <div className="field">
+            <label htmlFor="ts-policy">When the visit is completed or cancelled</label>
+            <select id="ts-policy" value={s.linkEndPolicy} disabled={ro} onChange={(e) => setS({ ...s, linkEndPolicy: e.target.value as 'expire' | 'revoke' })}>
+              <option value="expire">Keep the link for a few hours, then it expires</option>
+              <option value="revoke">Withdraw the link immediately</option>
+            </select>
+          </div>
+          {s.linkEndPolicy === 'expire' ? numF('linkExpiryHours', 'Link expires after the visit ends', 'hours') : <div className="field" />}
         </div>
         <p className="hint">The customer never sees the engineer’s phone number, other engineers or other customers. Links can be withdrawn from the call or from Tracking Links.</p>
       </section>
@@ -609,7 +624,14 @@ export function TrackingSettings() {
 // ---- Customer tracking links -----------------------------------------------------------------------------------------
 
 type LinkRow = { id: number; callId: number; callNo: string; customerName: string; siteName: string; state: string; createdAt: string; createdByName: string | null; sharedAt: string | null; sharedVia: string; accessCount: number; lastAccessAt: string | null; expiresAt: string; revokedAt: string | null; revokeReason: string };
+type Attempt = { id: number; at: string; result: string; failureReason: string; device: string; userAgent: string; visitor: string; callId: number | null; callNo: string | null; customerName: string | null };
 export function TrackingLinks() {
+  const [tab, setTab] = useState<'links' | 'attempts'>('links');
+  const [attempts, setAttempts] = useState<Attempt[] | null>(null);
+  const [aResult, setAResult] = useState('');
+  useEffect(() => {
+    if (tab === 'attempts') void api<Attempt[]>('GET', `/live/gps/link-access?result=${encodeURIComponent(aResult)}`).then(setAttempts).catch(() => setAttempts([]));
+  }, [tab, aResult]);
   const [rows, setRows] = useState<LinkRow[] | null>(null);
   const [q, setQ] = useState('');
   const [state, setState] = useState('');
@@ -629,6 +651,63 @@ export function TrackingLinks() {
           <p className="muted">Links sent to customers. Tokens are stored hashed; each link opens only its own visit.</p>
         </div>
       </div>
+      <div className="tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={tab === 'links'} className={`tab ${tab === 'links' ? 'active' : ''}`} onClick={() => setTab('links')}>
+          Links
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'attempts'} className={`tab ${tab === 'attempts' ? 'active' : ''}`} onClick={() => setTab('attempts')}>
+          Access log (all attempts)
+        </button>
+      </div>
+      {tab === 'attempts' && (
+        <>
+          <div className="filters">
+            <select value={aResult} onChange={(e) => setAResult(e.target.value)} aria-label="Result">
+              <option value="">All results</option>
+              {['Shown', 'Expired', 'Revoked', 'Invalid', 'Rate limited'].map((x) => (
+                <option key={x}>{x}</option>
+              ))}
+            </select>
+          </div>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>When</th>
+                  <th>Result</th>
+                  <th>Work order · customer</th>
+                  <th>Reason</th>
+                  <th>Device</th>
+                  <th>Visitor</th>
+                </tr>
+              </thead>
+              <tbody>
+                {attempts?.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="empty">
+                      No attempts.
+                    </td>
+                  </tr>
+                )}
+                {attempts?.map((x) => (
+                  <tr key={x.id}>
+                    <td className="small nowrap">{formatDateTime(x.at)}</td>
+                    <td>
+                      <span className={`badge ${x.result === 'Shown' ? '' : ['Invalid', 'Rate limited'].includes(x.result) ? 'badge-red' : 'badge-grey'}`}>{x.result}</span>
+                    </td>
+                    <td className="small">{x.callNo ? <><Link to={`/calls/${x.callId}#tracking`}>{x.callNo}</Link><div className="sub">{x.customerName}</div></> : <span className="muted">unknown link</span>}</td>
+                    <td className="small">{x.failureReason || '—'}</td>
+                    <td className="small" title={x.userAgent}>{x.device}</td>
+                    <td className="small mono">{x.visitor.slice(0, 6)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="hint">Tokens are never logged. Visitors are an anonymous code (keyed hash of the network address). 20 unknown tokens from one visitor block them for 10 minutes.</p>
+        </>
+      )}
+      {tab === 'links' && (<>
       <div className="filters">
         <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Call no. or customer" aria-label="Search" />
         <select value={state} onChange={(e) => setState(e.target.value)} aria-label="State">
@@ -695,6 +774,7 @@ export function TrackingLinks() {
           </tbody>
         </table>
       </div>
+      </>)}
       {log && (
         <div className="el-drawer-back" onClick={() => setLog(null)}>
           <aside className="el-drawer" role="dialog" aria-modal="true" aria-label="Access log" onClick={(e) => e.stopPropagation()}>
@@ -718,6 +798,234 @@ export function TrackingLinks() {
             <p className="hint">Visitors are recorded as an anonymous code (no IP address is stored); repeat views within 10 minutes count once.</p>
           </aside>
         </div>
+      )}
+    </>
+  );
+}
+
+// ---- Teams ---------------------------------------------------------------------------------------------------------
+
+type Member = { id: number; engineerId: number; engineerName: string; employeeId: string | null; startAt: string; endAt: string | null };
+type Team = { id: number; name: string; managerUserId: number | null; managerName: string | null; active: boolean; members: Member[]; history: Member[] };
+export function TrackingTeams() {
+  const [list, setList] = useState<Team[] | null>(null);
+  const [usersL, setUsers] = useState<{ id: number; fullName: string; roles: string[]; isActive: boolean }[]>([]);
+  const [engs, setEngs] = useState<{ id: number; name: string }[]>([]);
+  const [name, setName] = useState('');
+  const [mgr, setMgr] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const load = useCallback(() => void api<Team[]>('GET', '/live/gps/teams').then(setList).catch((e) => setMsg({ ok: false, text: e instanceof ApiError ? e.message : 'Could not load.' })), []);
+  useEffect(() => {
+    load();
+    api<typeof usersL>('GET', '/users').then(setUsers).catch(() => undefined);
+    api<{ engineers: { id: number; name: string }[] }>('GET', '/live/engineers').then((b) => setEngs(b.engineers)).catch(() => undefined);
+  }, [load]);
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
+    setMsg(null);
+    try {
+      await fn();
+      setMsg({ ok: true, text: ok });
+      load();
+    } catch (e) {
+      setMsg({ ok: false, text: e instanceof ApiError ? Object.values(e.fields)[0] ?? e.message : 'Could not reach the server.' });
+    }
+  };
+  const teamOf = (engineerId: number) => list?.find((t) => t.members.some((m) => m.engineerId === engineerId));
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Tracking Teams</h1>
+          <p className="muted">A team-only manager (e.g. Service Manager) sees only engineers in teams they manage. Moving an engineer keeps the old team’s past trips with the old manager.</p>
+        </div>
+        <PageActions>
+          <button type="button" className="btn btn-secondary btn-small" onClick={() => void run(() => api('POST', '/live/gps/teams/from-erpnext').then((r) => setMsg({ ok: true, text: `ERPNext “Reports To”: ${(r as { teams: number; members: number }).teams} team(s), ${(r as { members: number }).members} engineer(s) added.` })), 'Done.')}>
+            Create from ERPNext “Reports To”
+          </button>
+        </PageActions>
+      </div>
+      {msg && <div className={`alert ${msg.ok ? 'alert-success' : 'alert-error'}`}>{msg.text}</div>}
+      <form className="card inline-add" onSubmit={(e) => (e.preventDefault(), void run(() => api('POST', '/live/gps/teams', { name, managerUserId: mgr ? Number(mgr) : null }), 'Team added.').then(() => (setName(''), setMgr(''))))}>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Team name (e.g. Dehradun service)" aria-label="Team name" />
+        <select value={mgr} onChange={(e) => setMgr(e.target.value)} aria-label="Manager">
+          <option value="">— Manager —</option>
+          {usersL.filter((u) => u.isActive).map((u) => (
+            <option key={u.id} value={u.id}>
+              {u.fullName} ({u.roles.join(', ') || 'no role'})
+            </option>
+          ))}
+        </select>
+        <button type="submit" className="btn btn-small" disabled={name.trim().length < 2}>
+          Add team
+        </button>
+      </form>
+      <div className="ea-cards">
+        {list?.map((t) => (
+          <article key={t.id} className="card ea-card">
+            <header>
+              <div>
+                <b>{t.name}</b>
+                <div className="sub">Manager: {t.managerName ?? 'none'}</div>
+              </div>
+              {!t.active && <span className="badge badge-grey">Inactive</span>}
+            </header>
+            <ul className="ea-hist">
+              {t.members.map((m) => (
+                <li key={m.id}>
+                  {m.engineerName} <span className="sub">since {formatDateTime(m.startAt)}</span>{' '}
+                  <button type="button" className="link-btn small danger" onClick={() => window.confirm(`Remove ${m.engineerName} from ${t.name}?`) && void run(() => api('DELETE', `/live/gps/teams/${t.id}/members/${m.engineerId}`), 'Removed.')}>
+                    Remove
+                  </button>
+                </li>
+              ))}
+              {t.members.length === 0 && <li className="muted">No engineers yet.</li>}
+            </ul>
+            <select value="" aria-label={`Add engineer to ${t.name}`} onChange={(e) => e.target.value && void run(() => api('POST', `/live/gps/teams/${t.id}/members`, { engineerId: Number(e.target.value) }), 'Engineer added.')}>
+              <option value="">+ Add engineer…</option>
+              {engs.filter((e) => !t.members.some((m) => m.engineerId === e.id)).map((e) => {
+                const cur = teamOf(e.id);
+                return (
+                  <option key={e.id} value={e.id}>
+                    {e.name}{cur ? ` (moves from ${cur.name})` : ''}
+                  </option>
+                );
+              })}
+            </select>
+            {t.history.length > 0 && (
+              <details className="ua-help">
+                <summary>Past members ({t.history.length})</summary>
+                <ul className="ea-hist">
+                  {t.history.map((m) => (
+                    <li key={m.id}>
+                      {m.engineerName} <span className="sub">{formatDateTime(m.startAt)} → {m.endAt ? formatDateTime(m.endAt) : ''}</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </article>
+        ))}
+      </div>
+    </>
+  );
+}
+
+// ---- Distance & travel reports ---------------------------------------------------------------------------------------
+
+const REPORT_LIST: [string, string][] = [
+  ['workorder', 'Work Order-wise Travel'], ['daily', 'Daily Engineer Distance'], ['monthly', 'Monthly Engineer Distance'], ['customer', 'Customer-wise Travel'],
+  ['project', 'Project-wise Travel'], ['duration', 'Engineer Travel Duration'], ['arrival', 'Site Arrival and Delay'], ['quality', 'GPS Tracking Quality'],
+];
+type Rep = { title: string; columns: { key: string; label: string; unit?: string; total?: string }[]; rows: Record<string, string | number | null>[]; totals: Record<string, string | number | null>; notes: string[]; filterLine: string; filters: { from: string; to: string } };
+export function TrackingReports() {
+  const { branding } = useBranding();
+  const [params, setParams] = useSearchParams();
+  const kind = params.get('kind') ?? 'workorder';
+  const [rep, setRep] = useState<Rep | null>(null);
+  const [err, setErr] = useState('');
+  const [engs, setEngs] = useState<{ id: number; name: string }[]>([]);
+  const [teamsL, setTeams] = useState<{ id: number; name: string }[]>([]);
+  const qs = useMemo(() => {
+    const p = new URLSearchParams(params);
+    p.delete('kind');
+    return p.toString();
+  }, [params]);
+  useEffect(() => {
+    setErr('');
+    api<Rep>('GET', `/live/gps/reports/${kind}?${qs}`).then(setRep).catch((e) => (setRep(null), setErr(e instanceof ApiError ? Object.values(e.fields)[0] ?? e.message : 'Could not load the report.')));
+  }, [kind, qs]);
+  useEffect(() => {
+    api<{ engineers: { id: number; name: string }[] }>('GET', '/live/engineers').then((b) => setEngs(b.engineers)).catch(() => undefined);
+    api<{ id: number; name: string }[]>('GET', '/live/gps/teams').then(setTeams).catch(() => undefined);
+  }, []);
+  const set = (k: string, v: string) => {
+    const p = new URLSearchParams(params);
+    if (v) p.set(k, v);
+    else p.delete(k);
+    setParams(p, { replace: true });
+  };
+  const cell = (v: string | number | null | undefined, key: string) => (v === null || v === undefined || v === '' ? (key === 'gpsKm' ? <span className="muted">Incomplete</span> : key === 'roadKm' ? <span className="muted">Unavailable</span> : '—') : v);
+  const file = (fmt: string) => `/api/live/gps/reports/${kind}?${qs}${qs ? '&' : ''}format=${fmt}`;
+  return (
+    <>
+      <div className="page-head no-print">
+        <div>
+          <h1>Distance &amp; Travel Reports</h1>
+          <p className="muted">From tracking sessions. Actual GPS km is measured; road km is estimated; nothing is filled in when data is missing.</p>
+        </div>
+        <PageActions>
+          <a className="btn btn-secondary btn-small" href={file('xlsx')}>Export Excel</a>
+          <a className="btn btn-secondary btn-small" href={file('pdf')}>Export PDF</a>
+          <button type="button" className="btn btn-small" onClick={() => window.print()}>Print</button>
+        </PageActions>
+      </div>
+      <div className="filters no-print">
+        <select value={kind} onChange={(e) => set('kind', e.target.value)} aria-label="Report">
+          {REPORT_LIST.map(([k, l]) => (
+            <option key={k} value={k}>{l}</option>
+          ))}
+        </select>
+        <label className="filter-date">
+          <input type="date" value={params.get('from') ?? rep?.filters.from ?? ''} onChange={(e) => set('from', e.target.value)} aria-label="From" />
+          <span className="muted small">to</span>
+          <input type="date" value={params.get('to') ?? rep?.filters.to ?? ''} onChange={(e) => set('to', e.target.value)} aria-label="To" />
+        </label>
+        <select value={params.get('engineerId') ?? ''} onChange={(e) => set('engineerId', e.target.value)} aria-label="Engineer">
+          <option value="">All engineers</option>
+          {engs.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+        </select>
+        {teamsL.length > 0 && (
+          <select value={params.get('teamId') ?? ''} onChange={(e) => set('teamId', e.target.value)} aria-label="Team">
+            <option value="">All teams</option>
+            {teamsL.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+          </select>
+        )}
+        <select value={params.get('status') ?? ''} onChange={(e) => set('status', e.target.value)} aria-label="Tracking status">
+          <option value="">Any status</option>
+          {['Active', 'Completed', 'Cancelled', 'Abandoned'].map((x) => <option key={x}>{x}</option>)}
+        </select>
+        <input type="search" defaultValue={params.get('callNo') ?? ''} placeholder="Work order (Enter)" onKeyDown={(e) => e.key === 'Enter' && set('callNo', (e.target as HTMLInputElement).value)} aria-label="Work order" />
+        <input type="search" defaultValue={params.get('projectId') ?? ''} placeholder="Project ID (Enter)" onKeyDown={(e) => e.key === 'Enter' && set('projectId', (e.target as HTMLInputElement).value)} aria-label="Project" />
+      </div>
+      {err && <div className="alert alert-error">{err}</div>}
+      {rep && (
+        <section className="card rep-card">
+          <header className="rep-head">
+            <img src="/api/public/branding/logo/light" alt="" onError={(e) => ((e.target as HTMLImageElement).style.display = 'none')} />
+            <div>
+              <b>{branding.companyName}</b>
+              <h2>{rep.title} Report</h2>
+              <div className="small muted">{rep.filterLine} · generated {new Date().toLocaleString('en-IN')}</div>
+            </div>
+          </header>
+          <div className="table-wrap">
+            <table className="rep-table">
+              <thead>
+                <tr>
+                  {rep.columns.map((c) => <th key={c.key}>{c.label}{c.unit ? ` (${c.unit})` : ''}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {rep.rows.length === 0 && (
+                  <tr>
+                    <td colSpan={rep.columns.length} className="empty">No tracking sessions in this period.</td>
+                  </tr>
+                )}
+                {rep.rows.map((r, n) => (
+                  <tr key={n}>
+                    {rep.columns.map((c) => <td key={c.key} className={c.unit ? 'num' : ''}>{cell(r[c.key], c.key)}</td>)}
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  {rep.columns.map((c) => <td key={c.key} className={c.unit ? 'num' : ''}><b>{rep.totals[c.key] ?? ''}</b></td>)}
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+          {rep.notes.map((n) => <p key={n} className="hint">{n}</p>)}
+        </section>
       )}
     </>
   );

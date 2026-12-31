@@ -3,7 +3,7 @@
  * On the way → Reached, save the site location, travel allowance.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError, type JobMap, type LatLngT } from '../api';
+import { api, ApiError, type JobMap, type LatLngT, type ShareLink } from '../api';
 import { startTrip, stopTrip, subscribeTracker, type TrackerState } from '../tracker';
 import { ago, directionsUrl, distanceText, geoErrorText, getPosition, MapView, metresBetween, useWatchPosition, type MapLine, type MapMarker } from './maps';
 
@@ -16,6 +16,8 @@ export function TripCard({ callId, onChanged }: { callId: number; onChanged?: ()
   const [busy, setBusy] = useState('');
   const [msg, setMsg] = useState('');
   const [tracker, setTracker] = useState<TrackerState | null>(null);
+  const [share, setShare] = useState<ShareLink | null>(null);
+  const [shareErr, setShareErr] = useState('');
   const [route, setRoute] = useState<{ line: [number, number][]; km: number; minutes: number; method: string } | null>(null);
   const routeFrom = useRef<{ at: number; p: LatLngT } | null>(null);
   const { fix, error: gpsError } = useWatchPosition(true);
@@ -79,7 +81,13 @@ export function TripCard({ callId, onChanged }: { callId: number; onChanged?: ()
         accuracyM: p?.accuracyM ?? null,
         confirm,
       });
-      if (action === 'start') startTrip(callId);
+      if (action === 'start') {
+        startTrip(callId);
+        // Ready-filled WhatsApp for the customer (sent by the engineer, not by the server)
+        void api<ShareLink>('POST', `/calls/${callId}/track-link/prepare`)
+          .then((x) => (setShare(x), setShareErr('')))
+          .catch((e) => setShareErr(e instanceof ApiError ? e.message : 'Could not prepare the WhatsApp message.'));
+      }
       else stopTrip();
       if (action === 'reached') setMsg(r.siteHasLocation === false ? 'Reached. This site has no location yet: save it below.' : `Reached${r.reachedDistanceM != null ? `, ${distanceText(r.reachedDistanceM)} from the site pin` : ''}.`);
       await load();
@@ -162,6 +170,8 @@ export function TripCard({ callId, onChanged }: { callId: number; onChanged?: ()
           {onTheWay && ' Location is shared only during this trip.'}
         </p>
       )}
+      {share && share.share?.shareStatus !== 'Cancelled' && <ShareOnStart callId={callId} share={share} onDone={(st) => setShare(st ? { ...share, share: { ...(share.share ?? {}), shareStatus: st } } : null)} />}
+      {shareErr && <p className="error small">{shareErr}</p>}
       {onTheWay && (
         <p className="trip-banner">
           {sharingHere ? '📡 Sharing your location with the office and the customer' : 'Trip started'} since {hhmm(job.trip.onTheWayAt!)}.
@@ -198,6 +208,59 @@ export function TripCard({ callId, onChanged }: { callId: number; onChanged?: ()
         )}
       </p>
       {job.site?.accessNotes && <p className="small">Access: {job.site.accessNotes}</p>}
+    </div>
+  );
+}
+
+/** After Start Visit: WhatsApp the customer the tracking link (click-to-chat; we never claim it was delivered). */
+function ShareOnStart({ callId, share, onDone }: { callId: number; share: ShareLink; onDone: (status: string | null) => void }) {
+  const [note, setNote] = useState('');
+  const shared = share.share?.shareStatus === 'Shared';
+  const copy = async (text: string, what: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNote(`${what} copied.`);
+    } catch {
+      window.prompt(`Copy the ${what.toLowerCase()}:`, text);
+    }
+  };
+  const mark = async (via: string) => {
+    try {
+      await api('POST', `/calls/${callId}/track-link/shared`, { via });
+      onDone('Shared');
+    } catch (e) {
+      setNote(e instanceof ApiError ? e.message : 'Could not save.');
+    }
+  };
+  return (
+    <div className="share-box wa-start">
+      <strong>📲 Send the customer the tracking link</strong>
+      <p className="small muted">
+        To: {share.contactName ?? 'customer'} {share.contactMobile ? `(${share.contactMobile})` : ''}
+        {shared && <span className="badge"> Marked as shared</span>}
+      </p>
+      {!share.whatsappNumberValid && <p className="warn small">No valid mobile number for this customer: WhatsApp opens without a chat; choose the chat yourself.</p>}
+      <pre className="wa-msg">{share.message}</pre>
+      <div className="share-actions">
+        <a className="btn btn-small" href={share.whatsappUrl} target="_blank" rel="noreferrer" onClick={() => setNote('WhatsApp opened. After pressing Send there, tap “Mark as shared”.')}>
+          Open WhatsApp
+        </a>
+        <button type="button" className="btn btn-secondary btn-small" onClick={() => void copy(share.message, 'Message')}>
+          Copy message
+        </button>
+        <button type="button" className="btn btn-secondary btn-small" onClick={() => void copy(share.url, 'Link')}>
+          Copy link
+        </button>
+        {!shared && (
+          <button type="button" className="btn btn-secondary btn-small" onClick={() => void mark('WhatsApp')}>
+            ✓ Mark as shared
+          </button>
+        )}
+        <button type="button" className="link-btn small" onClick={() => void api('POST', `/calls/${callId}/track-link/share-cancel`).finally(() => onDone(null))}>
+          {shared ? 'Close' : 'Cancel'}
+        </button>
+      </div>
+      {note && <p className="hint">{note}</p>}
     </div>
   );
 }

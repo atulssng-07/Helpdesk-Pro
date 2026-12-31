@@ -2915,6 +2915,9 @@ export const trackingLinks = pgTable(
   {
     id: serial('id').primaryKey(),
     callId: bigint('call_id', { mode: 'number' }).notNull().references(() => serviceCalls.id, { onDelete: 'cascade' }),
+    sessionId: bigint('session_id', { mode: 'number' }), // latest tracking session of the visit
+    customerId: bigint('customer_id', { mode: 'number' }),
+    engineerId: bigint('engineer_id', { mode: 'number' }), // lead engineer when the link was made / trip started
     tokenHash: varchar('token_hash', { length: 64 }).notNull(),
     tokenEnc: text('token_enc'),
     status: varchar('status', { length: 10 }).notNull().default('Active'), // Active | Revoked (expiry is computed)
@@ -2923,8 +2926,13 @@ export const trackingLinks = pgTable(
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     revokedBy: integer('revoked_by').references(() => users.id, { onDelete: 'set null' }),
     revokeReason: varchar('revoke_reason', { length: 200 }).notNull().default(''),
-    sharedAt: timestamp('shared_at', { withTimezone: true }), // WhatsApp / copy pressed
+    // WhatsApp (manual click-to-chat): prepared → shared (we never claim "sent" or "delivered")
+    shareStatus: varchar('share_status', { length: 20 }).notNull().default('Not prepared'), // Not prepared | Prepared | Shared | Cancelled
+    preparedAt: timestamp('prepared_at', { withTimezone: true }),
+    sharedAt: timestamp('shared_at', { withTimezone: true }), // "Mark as shared" / WhatsApp / copy pressed
     sharedVia: varchar('shared_via', { length: 20 }).notNull().default(''),
+    sharedBy: integer('shared_by').references(() => users.id, { onDelete: 'set null' }),
+    shareMobile: varchar('share_mobile', { length: 20 }).notNull().default(''),
     accessCount: integer('access_count').notNull().default(0),
     lastAccessAt: timestamp('last_access_at', { withTimezone: true }),
   },
@@ -2940,11 +2948,49 @@ export const trackingLinkAccess = pgTable(
   'tracking_link_access',
   {
     id: bigserial('id', { mode: 'number' }).primaryKey(),
-    linkId: integer('link_id').notNull().references(() => trackingLinks.id, { onDelete: 'cascade' }),
+    linkId: integer('link_id').references(() => trackingLinks.id, { onDelete: 'cascade' }), // null = unknown token
+    callId: bigint('call_id', { mode: 'number' }),
+    customerId: bigint('customer_id', { mode: 'number' }),
     at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
-    visitor: varchar('visitor', { length: 16 }).notNull().default(''),
-    result: varchar('result', { length: 12 }).notNull(), // Shown | Expired | Revoked
+    visitor: varchar('visitor', { length: 16 }).notNull().default(''), // keyed hash of the IP, never the IP
+    result: varchar('result', { length: 14 }).notNull(), // Shown | Expired | Revoked | Invalid | Rate limited
+    failureReason: varchar('failure_reason', { length: 200 }).notNull().default(''),
+    source: varchar('source', { length: 20 }).notNull().default('Customer page'),
     device: varchar('device', { length: 40 }).notNull().default(''),
+    userAgent: varchar('user_agent', { length: 200 }).notNull().default(''),
   },
   (t) => [index('tracking_link_access_link_idx').on(t.linkId, t.at)],
+);
+
+/**
+ * Tracking teams: which engineers a Service Manager may see. Membership is dated, so history stays correct:
+ * a manager sees a past trip only if the engineer was in their team when it started.
+ */
+export const trackingTeams = pgTable(
+  'tracking_teams',
+  {
+    id: serial('id').primaryKey(),
+    name: varchar('name', { length: 100 }).notNull(),
+    managerUserId: integer('manager_user_id').references(() => users.id, { onDelete: 'set null' }),
+    active: boolean('active').notNull().default(true),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('tracking_teams_name_uq').on(sql`lower(${t.name})`), index('tracking_teams_manager_idx').on(t.managerUserId)],
+);
+export const trackingTeamMembers = pgTable(
+  'tracking_team_members',
+  {
+    id: serial('id').primaryKey(),
+    teamId: integer('team_id').notNull().references(() => trackingTeams.id, { onDelete: 'cascade' }),
+    engineerId: bigint('engineer_id', { mode: 'number' }).notNull().references(() => engineers.id, { onDelete: 'cascade' }),
+    startAt: timestamp('start_at', { withTimezone: true }).notNull().defaultNow(),
+    endAt: timestamp('end_at', { withTimezone: true }),
+    addedBy: integer('added_by').references(() => users.id, { onDelete: 'set null' }),
+    endedBy: integer('ended_by').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    uniqueIndex('tracking_team_members_one_current_uq').on(t.engineerId).where(sql`${t.endAt} is null`),
+    index('tracking_team_members_team_idx').on(t.teamId),
+  ],
 );

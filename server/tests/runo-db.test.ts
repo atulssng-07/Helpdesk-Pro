@@ -8,7 +8,7 @@ import { db, loggedIn, makeContact, makeCustomer, makeUser, pool, testApp } from
 describe('Runo foundation database and permissions (isolated *_test database only)', () => {
   it('has additive Runo tables without default role grants', async () => {
     const migrations = await pool.query('select count(*)::int as count from drizzle.__drizzle_migrations');
-    expect(migrations.rows[0]?.count).toBe(57);
+    expect(migrations.rows[0]?.count).toBe(59);
     const tables = await pool.query(`select tablename from pg_tables where schemaname = 'public' and tablename like 'runo_%' order by tablename`);
     expect(tables.rows.map((row: { tablename: string }) => row.tablename)).toEqual([
       'runo_api_budget',

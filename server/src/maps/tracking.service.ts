@@ -6,7 +6,7 @@
  *  - The customer's link shows the engineer only while on the way to them.
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { and, asc, desc, eq, isNotNull, isNull, lt, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { todayIn } from '../assets/assets.service.js';
 import type { Db } from '../db/client.js';
@@ -17,7 +17,8 @@ import { directionsLink, metresBetween, round6, type Point } from './geo.js';
 import { roadDistance, routeLine } from './routing.js';
 import { baseOf, distanceToSite, ensureClaim, getTravelSettings, type MapsDeps } from './travel.service.js';
 import { addRoadDistance, endSession, getGpsSettings, myGpsStatus, startSession } from '../gps/gps.service.js';
-import { resolveLink } from '../gps/links.service.js';
+import { attachSession, resolveLink } from '../gps/links.service.js';
+import { emitLive } from '../gps/live-events.js';
 
 type Ctx = { userId: number };
 const MAX_ACCURACY_FOR_LAST = 500; // a worse fix is kept in the trail but does not move the marker
@@ -83,6 +84,7 @@ export async function savePoints(db: Db, engineerId: number, points: InPoint[], 
         lastSource: source,
       })
       .where(and(eq(engineers.id, engineerId), sql`(${engineers.lastSeenAt} is null or ${engineers.lastSeenAt} < ${at})`));
+    emitLive({ engineerId, kind: 'position' });
   }
   return ok.length;
 }
@@ -208,6 +210,8 @@ export async function tripAction(deps: MapsDeps, callId: number, raw: unknown, c
     }
     await db.update(callEngineers).set({ onTheWayAt: now }).where(where);
     const session = gps.enabled ? await startSession(db, callId, e.id, ctx.userId, here) : null;
+    if (session) await attachSession(db, callId, session.id, e.id);
+    emitLive({ engineerId: e.id, kind: 'trip' });
     await logIt(`${e.engineerName} is on the way.`);
     await notify(db, team, { kind: 'trip.started', title: `${e.engineerName} on the way: ${c.callNo}`, body: `${site?.siteName ?? 'Site'}${site?.city ? `, ${site.city}` : ''}. Send the customer the live tracking link (WhatsApp) from the call.`, link: `/calls/${callId}#tracking`, refModule: 'Call', refId: callId }, ctx.userId);
     return { onTheWayAt: now, reachedAt: null, trackingRef: session?.ref ?? null };
@@ -217,6 +221,7 @@ export async function tripAction(deps: MapsDeps, callId: number, raw: unknown, c
     if (me.reachedAt) throw new HttpError(409, 'You already reached this site.');
     await db.update(callEngineers).set({ onTheWayAt: null }).where(where);
     await endSession(db, callId, e.id, 'Cancelled', 'Trip stopped by engineer');
+    emitLive({ engineerId: e.id, kind: 'trip' });
     await logIt(`${e.engineerName} stopped the trip (pressed by mistake or plan changed).`);
     return { onTheWayAt: null, reachedAt: null };
   }
@@ -233,6 +238,7 @@ export async function tripAction(deps: MapsDeps, callId: number, raw: unknown, c
   }
   await db.update(callEngineers).set({ onTheWayAt: me.onTheWayAt ?? now, reachedAt: now, reachedDistanceM: distanceM }).where(where);
   const ended = await endSession(db, callId, e.id, 'Completed', 'Reached site');
+  emitLive({ engineerId: e.id, kind: 'trip' });
   if (ended) void addRoadDistance(deps, ended.id).catch(() => undefined);
   const far = distanceM !== null && site && distanceM > site.geofenceM;
   await logIt(
@@ -290,7 +296,7 @@ export async function routeBetween(deps: MapsDeps, raw: unknown) {
 
 // ---- Coordinator live map -------------------------------------------------------------
 
-export async function liveBoard(db: Db, timezone: string, zoneId?: number) {
+export async function liveBoard(db: Db, timezone: string, zoneId?: number, onlyEngineers?: number[]) {
   const today = todayIn(timezone);
   const list = await db
     .select({
@@ -309,7 +315,7 @@ export async function liveBoard(db: Db, timezone: string, zoneId?: number) {
     })
     .from(engineers)
     .innerJoin(zones, eq(zones.id, engineers.baseZoneId))
-    .where(and(isNull(engineers.deletedAt), ne(engineers.status, 'Left'), zoneId ? eq(engineers.baseZoneId, zoneId) : undefined))
+    .where(and(isNull(engineers.deletedAt), ne(engineers.status, 'Left'), zoneId ? eq(engineers.baseZoneId, zoneId) : undefined, onlyEngineers ? (onlyEngineers.length ? inArray(engineers.id, onlyEngineers) : sql`false`) : undefined))
     .orderBy(asc(engineers.engineerName));
 
   const jobs = await db
@@ -335,7 +341,7 @@ export async function liveBoard(db: Db, timezone: string, zoneId?: number) {
     .innerJoin(callEngineers, eq(callEngineers.callId, serviceCalls.id))
     .innerJoin(sites, eq(sites.id, serviceCalls.siteId))
     .innerJoin(customers, eq(customers.id, serviceCalls.customerId))
-    .where(and(eq(serviceCalls.scheduledDate, today), isNull(serviceCalls.deletedAt), ne(serviceCalls.status, 'Cancelled')))
+    .where(and(eq(serviceCalls.scheduledDate, today), isNull(serviceCalls.deletedAt), ne(serviceCalls.status, 'Cancelled'), onlyEngineers ? (onlyEngineers.length ? inArray(callEngineers.engineerId, onlyEngineers) : sql`false`) : undefined))
     .orderBy(asc(serviceCalls.slotStart));
 
   // Lystloc day check-in: Present (green) / Checked out (red)
@@ -367,6 +373,26 @@ export async function liveBoard(db: Db, timezone: string, zoneId?: number) {
       jobsToday: mine.map((j) => ({ callId: j.callId, callNo: j.callNo, status: j.status, slot: j.slotStart ? `${j.slotStart}–${j.slotEnd}` : '', siteName: j.siteName, onTheWayAt: j.onTheWayAt, reachedAt: j.reachedAt })),
     };
   });
+  // GPS signal per engineer (never call an old position "live")
+  const gs = await getGpsSettings(db);
+  const ids = engineersOut.map((e) => e.id);
+  const devs = ids.length ? await db.execute<{ engineer_id: number; status: string; last_online_at: Date | null }>(sql`select engineer_id, status, last_online_at from gps_devices where engineer_id in ${ids} and status in ('Pending', 'Active', 'Disabled') order by id desc`) : { rows: [] };
+  const sess = ids.length ? await db.execute<{ engineer_id: number }>(sql`select engineer_id from tracking_sessions where status = 'Active' and engineer_id in ${ids}`) : { rows: [] };
+  const devBy = new Map<number, { status: string; last_online_at: Date | null }>();
+  for (const d of devs.rows) if (!devBy.has(Number(d.engineer_id))) devBy.set(Number(d.engineer_id), d);
+  const tracking = new Set(sess.rows.map((r) => Number(r.engineer_id)));
+  const signalOf = (e: (typeof engineersOut)[number]) => {
+    const d = devBy.get(e.id);
+    const age = e.ageMinutes;
+    if (d?.status === 'Disabled') return 'Tracking error';
+    if (!tracking.has(e.id)) return age !== null && age <= gs.staleMinutes ? 'Live' : 'Tracking stopped';
+    if (d && (!d.last_online_at || Date.now() - new Date(d.last_online_at).getTime() > gs.staleMinutes * 60_000) && (age === null || age > gs.staleMinutes)) return 'No GPS from phone';
+    if (age !== null && age <= gs.staleMinutes) return 'Live';
+    if (age !== null && age <= gs.staleMinutes * 3) return 'Delayed';
+    return 'Offline';
+  };
+  for (const e of engineersOut) (e as typeof e & { signal: string; tracking: boolean }).signal = signalOf(e);
+  for (const e of engineersOut) (e as typeof e & { tracking: boolean }).tracking = tracking.has(e.id);
   const siteMap = new Map<number, { id: number; name: string; city: string; customerName: string; lat: number; lng: number; calls: string[] }>();
   for (const j of jobs) {
     if (j.siteLat === null || j.siteLng === null) continue;
@@ -374,7 +400,7 @@ export async function liveBoard(db: Db, timezone: string, zoneId?: number) {
     if (!s.calls.includes(j.callNo)) s.calls.push(j.callNo);
     siteMap.set(j.siteId, s);
   }
-  return { today, engineers: engineersOut, sites: [...siteMap.values()], noLocationJobs: jobs.filter((j) => j.siteLat === null).map((j) => j.callNo) };
+  return { today, engineers: engineersOut as (typeof engineersOut[number] & { signal: string; tracking: boolean })[], sites: [...siteMap.values()], noLocationJobs: jobs.filter((j) => j.siteLat === null).map((j) => j.callNo), staleMinutes: gs.staleMinutes };
 }
 
 /** GPS trail of one engineer for one day (local date). */

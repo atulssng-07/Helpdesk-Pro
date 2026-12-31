@@ -27,6 +27,8 @@ const TrackingDevices = lazy(() => import('./pages/tracking/Tracking').then((m) 
 const TrackingSessions = lazy(() => import('./pages/tracking/Tracking').then((m) => ({ default: m.TrackingSessions })));
 const TrackingSessionDetail = lazy(() => import('./pages/tracking/Tracking').then((m) => ({ default: m.TrackingSessionDetail })));
 const TrackingLinks = lazy(() => import('./pages/tracking/Tracking').then((m) => ({ default: m.TrackingLinks })));
+const TrackingTeams = lazy(() => import('./pages/tracking/Tracking').then((m) => ({ default: m.TrackingTeams })));
+const TrackingReports = lazy(() => import('./pages/tracking/Tracking').then((m) => ({ default: m.TrackingReports })));
 const TrackingSettings = lazy(() => import('./pages/tracking/Tracking').then((m) => ({ default: m.TrackingSettings })));
 const LiveMap = lazy(() => import('./pages/LiveMap').then((m) => ({ default: m.LiveMap })));
 const CustomerComms = lazy(() => import('./pages/customer/CustomerComms').then((m) => ({ default: m.CustomerComms })));
@@ -318,6 +320,8 @@ export function App() {
           <Route path="/tracking/sessions/:sessId" element={page(<TrackingSessionDetail />)} />
           <Route path="/tracking/settings" element={page(<TrackingSettings />)} />
           <Route path="/tracking/links" element={page(<TrackingLinks />)} />
+          <Route path="/tracking/teams" element={page(<TrackingTeams />)} />
+          <Route path="/tracking/reports" element={page(<TrackingReports />)} />
           <Route path="/lystloc" element={page(<LystlocAttendance />)} />
           <Route path="/lystloc/customers" element={page(<LystlocCustomers />)} />
           <Route path="/lystloc/staff" element={page(<LystlocStaff />)} />

@@ -21,6 +21,8 @@ import { HttpError, invalid, notFound } from '../lib/errors.js';
 import { notify } from '../notifications/notifications.service.js';
 import { captureError } from '../errors/capture.js';
 import { metresBetween, round6, type Point } from '../maps/geo.js';
+import { engineerCond, sessionCond, type Scope } from './scope.js';
+import { emitLive } from './live-events.js';
 import { roadDistance } from '../maps/routing.js';
 import type { MapsDeps } from '../maps/travel.service.js';
 
@@ -38,12 +40,14 @@ export type GpsSettings = {
   requireDevice: boolean; // Start Visit only with a registered, verified device
   // Customer tracking link
   linkExpiryHours: number; // link stops this long after the visit is completed / cancelled
+  teamScopedRoles: string[]; // these roles see only engineers in teams they manage
+  linkEndPolicy: 'expire' | 'revoke'; // revoke = stops as soon as the visit is completed / cancelled
   showEngineerName: boolean;
   showDistance: boolean;
   showEta: boolean;
   showOfficePhone: boolean;
 };
-export const GPS_DEFAULTS: GpsSettings = { enabled: true, onlyDuringVisit: true, maxAccuracyM: 100, maxSpeedKmh: 150, minMoveM: 15, staleMinutes: 10, abandonHours: 8, arrivalDetection: true, requireDevice: false, linkExpiryHours: 24, showEngineerName: true, showDistance: true, showEta: true, showOfficePhone: true };
+export const GPS_DEFAULTS: GpsSettings = { enabled: true, onlyDuringVisit: true, maxAccuracyM: 100, maxSpeedKmh: 150, minMoveM: 15, staleMinutes: 10, abandonHours: 8, arrivalDetection: true, requireDevice: false, linkExpiryHours: 24, teamScopedRoles: ['Manager'], linkEndPolicy: 'expire', showEngineerName: true, showDistance: true, showEta: true, showOfficePhone: true };
 const KEY = 'gps_tracking';
 let cache: { at: number; s: GpsSettings } | null = null;
 /** Tests: forget cached settings after the database is reset. */
@@ -64,7 +68,7 @@ export async function getGpsSettings(db: Db): Promise<GpsSettings> {
 const settingsSchema = z.object({
   enabled: z.boolean(), onlyDuringVisit: z.boolean(), maxAccuracyM: z.number().int().min(10).max(1000), maxSpeedKmh: z.number().int().min(40).max(400), minMoveM: z.number().int().min(0).max(200),
   staleMinutes: z.number().int().min(2).max(120), abandonHours: z.number().int().min(1).max(48), arrivalDetection: z.boolean(), requireDevice: z.boolean(),
-  linkExpiryHours: z.number().int().min(1).max(168), showEngineerName: z.boolean(), showDistance: z.boolean(), showEta: z.boolean(), showOfficePhone: z.boolean(),
+  linkExpiryHours: z.number().int().min(1).max(168), teamScopedRoles: z.array(z.string().trim().min(1).max(60)).max(20), linkEndPolicy: z.enum(['expire', 'revoke']), showEngineerName: z.boolean(), showDistance: z.boolean(), showEta: z.boolean(), showOfficePhone: z.boolean(),
 });
 export async function saveGpsSettings(db: Db, raw: unknown) {
   const p = settingsSchema.safeParse({ ...GPS_DEFAULTS, ...((raw ?? {}) as object) });
@@ -91,12 +95,13 @@ function newIdentifier() {
 }
 const devEvent = (db: Db, deviceId: number, action: string, detail: string, byUser: number | null) => db.insert(gpsDeviceEvents).values({ deviceId, action, detail, byUser });
 
-export async function listDevices(db: Db, staleMinutes: number) {
+export async function listDevices(db: Db, staleMinutes: number, scope: Scope = { kind: 'all' }) {
   const rows = await db
     .select({ d: gpsDevices, engineerName: engineers.engineerName, employeeId: engineers.erpnextEmployeeId, engineerStatus: engineers.status, registeredByName: users.fullName })
     .from(gpsDevices)
     .innerJoin(engineers, eq(engineers.id, gpsDevices.engineerId))
     .leftJoin(users, eq(users.id, gpsDevices.registeredBy))
+    .where(engineerCond(scope, gpsDevices.engineerId))
     .orderBy(asc(sql`case ${gpsDevices.status} when 'Active' then 0 when 'Pending' then 1 else 2 end`), asc(engineers.engineerName), desc(gpsDevices.id));
   const now = Date.now();
   return rows.map(({ d, ...r }) => {
@@ -402,6 +407,7 @@ export async function ingestTraccar(deps: MapsDeps, query: Record<string, unknow
     }
     return { stored: rows.length, rejected, session: sess ?? null, arrived };
   });
+  if (result.stored || result.session) emitLive({ engineerId: dev.engineerId, kind: 'position' });
   if (result.arrived && result.session) {
     const [c] = await db.select({ callNo: serviceCalls.callNo, coordinatorId: serviceCalls.coordinatorId, createdBy: serviceCalls.createdBy, name: engineers.engineerName }).from(serviceCalls).innerJoin(engineers, eq(engineers.id, dev.engineerId)).where(eq(serviceCalls.id, result.session.callId));
     if (c) await notify(db, [c.coordinatorId, c.createdBy], { kind: 'trip.arrival', title: `Arrival detected: ${c.name} — ${c.callNo}`, body: 'GPS shows the engineer inside the site geo-fence. The engineer still confirms “Reached”.', link: `/calls/${result.session.callId}`, refModule: 'Call', refId: result.session.callId }, null);
@@ -416,8 +422,10 @@ const sessionCols = {
   gpsKm: trackingSessions.gpsKm, roadKm: trackingSessions.roadKm, roadMethod: trackingSessions.roadMethod, validPoints: trackingSessions.validPoints, rejectedPoints: trackingSessions.rejectedPoints, lastAt: trackingSessions.lastAt, lastAccuracyM: trackingSessions.lastAccuracyM,
   callId: trackingSessions.callId, callNo: serviceCalls.callNo, engineerId: trackingSessions.engineerId, engineerName: engineers.engineerName, customerName: customers.customerName, siteName: sites.siteName, deviceId: trackingSessions.deviceId,
 };
-export async function listSessions(db: Db, q: Record<string, unknown>) {
+export async function listSessions(db: Db, q: Record<string, unknown>, scope: Scope = { kind: 'all' }) {
   const conds = [];
+  const sc = sessionCond(scope, trackingSessions.engineerId, trackingSessions.startedAt);
+  if (sc) conds.push(sc);
   if (q.status) conds.push(eq(trackingSessions.status, String(q.status)));
   if (Number(q.engineerId)) conds.push(eq(trackingSessions.engineerId, Number(q.engineerId)));
   if (q.from) conds.push(gte(trackingSessions.startedAt, new Date(`${String(q.from)}T00:00:00+05:30`)));
@@ -431,8 +439,8 @@ export async function listSessions(db: Db, q: Record<string, unknown>) {
   return { items, total: n, page, pages: Math.max(1, Math.ceil(n / 50)) };
 }
 
-export async function sessionDetail(db: Db, id: number) {
-  const [s] = await db.select({ ...sessionCols, startLat: trackingSessions.startLat, startLng: trackingSessions.startLng, destLat: trackingSessions.destLat, destLng: trackingSessions.destLng, lastLat: trackingSessions.lastLat, lastLng: trackingSessions.lastLng }).from(trackingSessions).innerJoin(serviceCalls, eq(serviceCalls.id, trackingSessions.callId)).innerJoin(engineers, eq(engineers.id, trackingSessions.engineerId)).innerJoin(customers, eq(customers.id, serviceCalls.customerId)).innerJoin(sites, eq(sites.id, serviceCalls.siteId)).where(eq(trackingSessions.id, id));
+export async function sessionDetail(db: Db, id: number, scope: Scope = { kind: 'all' }) {
+  const [s] = await db.select({ ...sessionCols, startLat: trackingSessions.startLat, startLng: trackingSessions.startLng, destLat: trackingSessions.destLat, destLng: trackingSessions.destLng, lastLat: trackingSessions.lastLat, lastLng: trackingSessions.lastLng }).from(trackingSessions).innerJoin(serviceCalls, eq(serviceCalls.id, trackingSessions.callId)).innerJoin(engineers, eq(engineers.id, trackingSessions.engineerId)).innerJoin(customers, eq(customers.id, serviceCalls.customerId)).innerJoin(sites, eq(sites.id, serviceCalls.siteId)).where(and(eq(trackingSessions.id, id), sessionCond(scope, trackingSessions.engineerId, trackingSessions.startedAt)));
   if (!s) throw notFound('Tracking session');
   const points = await db.select({ lat: engineerLocations.latitude, lng: engineerLocations.longitude, at: engineerLocations.recordedAt, accuracyM: engineerLocations.accuracyM, speedKmh: engineerLocations.speedKmh, quality: engineerLocations.quality }).from(engineerLocations).where(eq(engineerLocations.sessionId, id)).orderBy(asc(engineerLocations.recordedAt)).limit(5000);
   const rejectedBy: Record<string, number> = {};
@@ -441,20 +449,21 @@ export async function sessionDetail(db: Db, id: number) {
 }
 
 /** Dashboard numbers for the tracking pages. */
-export async function trackingSummary(db: Db) {
+export async function trackingSummary(db: Db, scope: Scope = { kind: 'all' }) {
   const s = await getGpsSettings(db);
+  const eng = scope.kind === 'all' ? sql`true` : scope.engineerIds.length ? sql`engineer_id in ${scope.engineerIds}` : sql`false`;
   const [d] = (
     await db.execute<{ devices: number; online: number; pending: number; active: number; arrived: number; stale: number; today: number; km_today: number }>(sql`
-      select (select count(*) from gps_devices where status in ('Pending', 'Active'))::int as devices,
-             (select count(*) from gps_devices where status = 'Active' and last_online_at > now() - make_interval(mins => ${s.staleMinutes}))::int as online,
-             (select count(*) from gps_devices where status = 'Pending')::int as pending,
-             (select count(*) from tracking_sessions where status = 'Active')::int as active,
-             (select count(*) from tracking_sessions where status = 'Active' and arrival_detected_at is not null)::int as arrived,
-             (select count(*) from tracking_sessions where status = 'Active' and coalesce(last_at, started_at) < now() - make_interval(mins => ${s.staleMinutes}))::int as stale,
-             (select count(*) from tracking_sessions where started_at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata')::int as today,
-             (select coalesce(sum(gps_km), 0)::float from tracking_sessions where started_at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata') as km_today`)
+      select (select count(*) from gps_devices where ${eng} and status in ('Pending', 'Active'))::int as devices,
+             (select count(*) from gps_devices where ${eng} and status = 'Active' and last_online_at > now() - make_interval(mins => ${s.staleMinutes}))::int as online,
+             (select count(*) from gps_devices where ${eng} and status = 'Pending')::int as pending,
+             (select count(*) from tracking_sessions where ${eng} and status = 'Active')::int as active,
+             (select count(*) from tracking_sessions where ${eng} and status = 'Active' and arrival_detected_at is not null)::int as arrived,
+             (select count(*) from tracking_sessions where ${eng} and status = 'Active' and coalesce(last_at, started_at) < now() - make_interval(mins => ${s.staleMinutes}))::int as stale,
+             (select count(*) from tracking_sessions where ${eng} and started_at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata')::int as today,
+             (select coalesce(sum(gps_km), 0)::float from tracking_sessions where ${eng} and started_at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata') as km_today`)
   ).rows;
-  return { ...d!, settings: s };
+  return { ...d!, settings: s, scope: scope.kind };
 }
 
 /** For the engineer's own job screen: is background GPS arriving? */

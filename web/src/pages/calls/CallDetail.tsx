@@ -497,6 +497,13 @@ function Tracking({ c }: { c: Call }) {
             onShared={(via) => void api('POST', `/calls/${c.id}/track-link/shared`, { via }).catch(() => undefined)}
             note="The customer sees the visit status, and the engineer on the map only while on the way (no app or login needed). The link stops a set time after the visit ends; you can withdraw it any time."
           />
+          {share.share && share.share.shareStatus !== 'Not prepared' && (
+            <p className="small muted">
+              WhatsApp: {share.share.shareStatus}
+              {share.share.sharedAt ? ` · ${share.share.sharedVia} by ${share.share.sharedByName ?? '—'}, ${new Date(share.share.sharedAt).toLocaleString('en-IN')}` : ''}
+              {share.share.shareStatus === 'Shared' ? ' (marked by staff; delivery is not confirmed)' : ''}
+            </p>
+          )}
           {c.can.write && (
             <button type="button" className="link-btn small danger" onClick={() => window.confirm('Withdraw this link? The customer can no longer open it.') && void api('POST', `/calls/${c.id}/track-link/revoke`, { reason: 'Withdrawn by the office' }).then(() => (setShare(null), setErr('Link withdrawn. Press “Customer tracking link” to make a new one.')))}>
               Withdraw link

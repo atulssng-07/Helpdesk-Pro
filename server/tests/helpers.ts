@@ -12,6 +12,7 @@ import { TEST_DATABASE_URL, assertTestDatabase } from './test-db.js';
 import os from 'node:os';
 import path from 'node:path';
 import { clearGpsSettingsCache } from '../src/gps/gps.service.js';
+import { clearLinkGuards } from '../src/gps/links.service.js';
 
 export const TEST_UPLOAD_DIR = path.join(os.tmpdir(), 'helpdesk-test-uploads');
 
@@ -23,6 +24,7 @@ export const ZONE = { dehradun: 1, rishikesh: 2, kumaon: 3, delhi: 4, mumbai: 5,
 
 export async function resetDb() {
   clearGpsSettingsCache();
+  clearLinkGuards();
   await pool.query('truncate tracking_sessions, gps_device_events, gps_devices, email_test_runs, email_account_audit, email_log, email_accounts, escalation_deliveries, escalation_actions, escalation_rule_audit, escalations, escalation_rules, escalation_runs, error_log_deletions, error_log_events, error_occurrences, error_logs, erp_dn_asset_log, runo_api_reservations, runo_api_budget, runo_sync_state, erp_projects, erp_wo_sync_log, password_resets, user_guide_prefs, module_guides, feedback_events, feedback_requests, assignment_audits, skill_relations, erp_serial_syncs, erp_serials, permission_audit_logs, permission_snapshots, permission_levels, permission_level_fields, service_report_approvals, service_report_revisions, service_report_signatures, service_report_materials, service_report_photos, service_reports, lystloc_customer_contacts, lystloc_customers, lystloc_employees, lystloc_attendance, visit_verifications, lystloc_events, email_templates, communications, ticket_engineer_ratings, record_activity, record_comments, record_assignments, call_reschedules, call_visit_days, travel_claims, engineer_locations, location_requests, route_cache, notifications, push_subscriptions, call_activities, service_charge_lines, call_engineers, service_calls, charge_rates, attachments, ticket_activities, ticket_assets, tickets, holidays, sla_policy_rules, sla_policies, ticket_categories, engineer_skills, engineers, skills, amc_contract_sites, amc_contracts, doc_counters, assets, sites, contacts, customers, zones, sync_logs, select_options, users, role_profiles, roles restart identity cascade');
   await pool.query('insert into roles select * from seed.roles; insert into doc_permissions select * from seed.doc_permissions; insert into permission_levels select * from seed.permission_levels; insert into permission_level_fields select * from seed.permission_level_fields; insert into select_options select * from seed.select_options; delete from app_settings; insert into app_settings select * from seed.app_settings; insert into email_templates (name, subject, body, is_shared) select name, subject, body, is_shared from seed.email_templates order by id;');
   await pool.query("select setval('roles_id_seq', (select max(id) from roles)), setval('doc_permissions_id_seq', (select max(id) from doc_permissions)), setval('select_options_id_seq', (select max(id) from select_options)), setval('permission_levels_id_seq', greatest(1, (select max(id) from permission_levels))), setval('permission_level_fields_id_seq', greatest(1, (select max(id) from permission_level_fields)))");

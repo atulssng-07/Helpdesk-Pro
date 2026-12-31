@@ -50,10 +50,45 @@ export function LiveMap() {
   useEffect(() => {
     getZones().then(setZones).catch(() => undefined);
   }, []);
+  // Real-time: Server-Sent Events move markers at once; a full refresh still runs (every 20 s without the stream,
+  // every 60 s with it) so derived fields (state, distance, signal) stay right. Bursts are collapsed.
+  const [rt, setRt] = useState<'connecting' | 'live' | 'polling'>('connecting');
+  const [flash, setFlash] = useState<Record<number, number>>({});
   useEffect(() => {
     load();
-    const id = setInterval(load, 20_000);
-    return () => clearInterval(id);
+    let poll = setInterval(load, 20_000);
+    let es: EventSource | null = null;
+    let refresh: ReturnType<typeof setTimeout> | null = null;
+    if (typeof EventSource !== 'undefined') {
+      es = new EventSource('/api/live/stream');
+      es.addEventListener('hello', () => {
+        setRt('live');
+        clearInterval(poll);
+        poll = setInterval(load, 60_000);
+        load(); // catch up after a reconnect
+      });
+      const onPos = (ev: MessageEvent) => {
+        const p = JSON.parse(ev.data as string) as { id: number; lat: number | null; lng: number | null; accuracyM: number | null; speedKmh: number | null; seenAt: string | null; source: string | null };
+        setBoard((b) => (b ? { ...b, engineers: b.engineers.map((e) => (e.id === p.id ? { ...e, position: p.lat != null && p.lng != null ? { lat: p.lat, lng: p.lng } : e.position, accuracyM: p.accuracyM, speedKmh: p.speedKmh, seenAt: p.seenAt, source: (p.source ?? e.source) as LiveEngineer["source"], ageMinutes: 0, signal: e.tracking ? 'Live' : e.signal } : e)) } : b));
+        setFlash((f) => ({ ...f, [p.id]: Date.now() }));
+        setUpdated(new Date());
+        if (refresh) clearTimeout(refresh);
+        refresh = setTimeout(load, 3000);
+      };
+      es.addEventListener('position', onPos);
+      es.addEventListener('trip', onPos);
+      es.onerror = () => {
+        // The browser reconnects by itself; meanwhile poll every 20 s
+        setRt('polling');
+        clearInterval(poll);
+        poll = setInterval(load, 20_000);
+      };
+    } else setRt('polling');
+    return () => {
+      clearInterval(poll);
+      if (refresh) clearTimeout(refresh);
+      es?.close();
+    };
   }, [load]);
 
   useEffect(() => {
@@ -72,10 +107,10 @@ export function LiveMap() {
       m.push({
         id: `e${e.id}`,
         point: e.position,
-        kind: STATE_KIND[e.state],
+        kind: e.signal && e.signal !== 'Live' && (e.state === 'on the way' || e.state === 'live') ? 'stale' : STATE_KIND[e.state],
         label: e.name.split(' ')[0],
         accuracyM: e.id === chosen ? e.accuracyM : null,
-        popup: `<b>${escapeHtml(e.name)}</b>${e.attendance ? ` · ${escapeHtml(e.attendance.status)}${e.attendance.firstIn ? ` (in ${hhmm(e.attendance.firstIn)}${e.attendance.lastOut ? `, out ${hhmm(e.attendance.lastOut)}` : ''})` : ''}` : ''}<br>${STATE_TEXT[e.state]} · ${e.seenAt ? ago(e.seenAt) : ''}${e.source ? ` (${e.source})` : ''}${e.address ? `<br>${escapeHtml(e.address)}` : ''}${e.current ? `<br>${escapeHtml(e.current.callNo)}: ${escapeHtml(e.current.siteName)}` : ''}`,
+        popup: `<b>${escapeHtml(e.name)}</b>${e.attendance ? ` · ${escapeHtml(e.attendance.status)}${e.attendance.firstIn ? ` (in ${hhmm(e.attendance.firstIn)}${e.attendance.lastOut ? `, out ${hhmm(e.attendance.lastOut)}` : ''})` : ''}` : ''}<br>${STATE_TEXT[e.state]}${e.signal ? ` · ${escapeHtml(e.signal)}` : ''} · last update ${e.seenAt ? ago(e.seenAt) : '—'}${e.source ? ` (${e.source})` : ''}${e.address ? `<br>${escapeHtml(e.address)}` : ''}${e.current ? `<br>${escapeHtml(e.current.callNo)}: ${escapeHtml(e.current.siteName)}` : ''}`,
       });
     }
     return m;
@@ -90,7 +125,9 @@ export function LiveMap() {
         <div>
           <h1>Live Map</h1>
           <p className="muted">
-            Engineers&apos; last known position (phone app during trips, Lystloc otherwise) and today&apos;s job sites. Refreshes every 20 seconds{updated ? ` · updated ${hhmm(updated.toISOString())}` : ''}.
+            Engineers&apos; last known position and today&apos;s job sites.{' '}
+            <span className={`rt-badge rt-${rt}`}>{rt === 'live' ? '● Real-time' : rt === 'polling' ? '◌ Reconnecting — refreshing every 20 s' : '◌ Connecting…'}</span>
+            {updated ? ` · last update ${new Date(updated).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}` : ''}
           </p>
         </div>
         <PageActions>
@@ -167,6 +204,7 @@ export function LiveMap() {
                 </strong>
                 <span className="muted small">
                   {STATE_TEXT[e.state]}
+                  {e.signal && <span className={`sig sig-${e.signal.replace(/\s+/g, '-').toLowerCase()}${flash[e.id] && Date.now() - flash[e.id]! < 4000 ? ' sig-flash' : ''}`}>{flash[e.id] && Date.now() - flash[e.id]! < 4000 ? 'Updating' : e.signal}</span>}
                   {e.seenAt ? ` · ${ago(e.seenAt)}` : ''}
                   {e.speedKmh ? ` · ${Math.round(e.speedKmh)} km/h` : ''}
                 </span>
