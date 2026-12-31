@@ -1207,7 +1207,7 @@ export const locationRequests = pgTable(
   (t) => [index('location_requests_site_idx').on(t.siteId)],
 );
 
-export const LOCATION_SOURCES = ['App', 'Lystloc'] as const;
+export const LOCATION_SOURCES = ['App', 'Lystloc', 'Traccar'] as const;
 
 /** Engineer GPS points (kept 90 days). */
 export const engineerLocations = pgTable(
@@ -1224,8 +1224,14 @@ export const engineerLocations = pgTable(
     receivedAt: timestamp('received_at', { withTimezone: true }).notNull().defaultNow(),
     source: varchar('source', { length: 10 }).notNull(),
     callId: bigint('call_id', { mode: 'number' }).references(() => serviceCalls.id, { onDelete: 'set null' }),
+    // Background GPS (Traccar Client): which device / tracking session, and why a point was not used
+    deviceId: integer('device_id'),
+    sessionId: bigint('session_id', { mode: 'number' }),
+    quality: varchar('quality', { length: 20 }), // null = valid; poor_accuracy | jump | out_of_order | mock
+    batteryPct: integer('battery_pct'),
   },
   (t) => [
+    index('engineer_locations_session_idx').on(t.sessionId, t.recordedAt),
     index('engineer_locations_engineer_time_idx').on(t.engineerId, t.recordedAt),
     index('engineer_locations_time_idx').on(t.recordedAt),
     check('engineer_locations_source_check', inList(t.source, LOCATION_SOURCES)),
@@ -2804,4 +2810,98 @@ export const emailAccountAudit = pgTable(
     at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index('email_account_audit_acc_idx').on(t.accountId, t.at)],
+);
+
+
+// ---- Live Engineer Tracking (background GPS from Traccar Client) -------------------------------------------------
+// Phones run the free Traccar Client app, which posts positions straight to HelpDesk Pro (/api/gps/traccar).
+// The device identifier works like a password: only its SHA-256 is stored; it is shown once at registration.
+
+export const GPS_DEVICE_STATUSES = ['Pending', 'Active', 'Disabled', 'Replaced'] as const;
+export const gpsDevices = pgTable(
+  'gps_devices',
+  {
+    id: serial('id').primaryKey(),
+    engineerId: bigint('engineer_id', { mode: 'number' }).notNull().references(() => engineers.id, { onDelete: 'cascade' }),
+    deviceName: varchar('device_name', { length: 140 }).notNull().default(''),
+    identifierHash: varchar('identifier_hash', { length: 64 }).notNull(),
+    identifierHint: varchar('identifier_hint', { length: 12 }).notNull().default(''), // last 4 characters
+    platform: varchar('platform', { length: 20 }).notNull().default('Android'), // Android | iOS
+    model: varchar('model', { length: 140 }).notNull().default(''),
+    mobile: varchar('mobile', { length: 20 }).notNull().default(''),
+    status: varchar('status', { length: 12 }).notNull().default('Pending'),
+    remarks: text('remarks').notNull().default(''),
+    registeredAt: timestamp('registered_at', { withTimezone: true }).notNull().defaultNow(),
+    registeredBy: integer('registered_by').references(() => users.id, { onDelete: 'set null' }),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }), // first valid message received
+    lastOnlineAt: timestamp('last_online_at', { withTimezone: true }), // last message of any kind
+    lastPositionAt: timestamp('last_position_at', { withTimezone: true }), // last fix time (stored or not)
+    lastAccuracyM: integer('last_accuracy_m'),
+    lastBatteryPct: integer('last_battery_pct'),
+    lastCharging: boolean('last_charging'),
+    messagesToday: integer('messages_today').notNull().default(0),
+    replacedById: integer('replaced_by_id'),
+    disabledAt: timestamp('disabled_at', { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex('gps_devices_identifier_uq').on(t.identifierHash),
+    // one working device per engineer
+    uniqueIndex('gps_devices_one_live_uq').on(t.engineerId).where(sql`${t.status} in ('Pending', 'Active')`),
+    index('gps_devices_engineer_idx').on(t.engineerId),
+    check('gps_devices_status_check', inList(t.status, GPS_DEVICE_STATUSES)),
+  ],
+);
+
+export const gpsDeviceEvents = pgTable(
+  'gps_device_events',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    deviceId: integer('device_id').notNull().references(() => gpsDevices.id, { onDelete: 'cascade' }),
+    action: varchar('action', { length: 40 }).notNull(),
+    detail: text('detail').notNull().default(''),
+    byUser: integer('by_user').references(() => users.id, { onDelete: 'set null' }),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('gps_device_events_device_idx').on(t.deviceId, t.at)],
+);
+
+export const TRACKING_SESSION_STATUSES = ['Active', 'Completed', 'Cancelled', 'Abandoned'] as const;
+/** One engineer's trip to one call's site: Start Visit → Reached (or cancelled / abandoned). */
+export const trackingSessions = pgTable(
+  'tracking_sessions',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    ref: varchar('ref', { length: 20 }).notNull(),
+    callId: bigint('call_id', { mode: 'number' }).notNull().references(() => serviceCalls.id, { onDelete: 'cascade' }),
+    engineerId: bigint('engineer_id', { mode: 'number' }).notNull().references(() => engineers.id, { onDelete: 'cascade' }),
+    deviceId: integer('device_id').references(() => gpsDevices.id, { onDelete: 'set null' }),
+    status: varchar('status', { length: 12 }).notNull().default('Active'),
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+    arrivalDetectedAt: timestamp('arrival_detected_at', { withTimezone: true }), // GPS inside the site geo-fence
+    reachedAt: timestamp('reached_at', { withTimezone: true }), // engineer confirmed
+    endedAt: timestamp('ended_at', { withTimezone: true }),
+    endReason: varchar('end_reason', { length: 200 }).notNull().default(''),
+    startLat: numeric('start_lat', { precision: 9, scale: 6, mode: 'number' }),
+    startLng: numeric('start_lng', { precision: 9, scale: 6, mode: 'number' }),
+    destLat: numeric('dest_lat', { precision: 9, scale: 6, mode: 'number' }),
+    destLng: numeric('dest_lng', { precision: 9, scale: 6, mode: 'number' }),
+    lastLat: numeric('last_lat', { precision: 9, scale: 6, mode: 'number' }),
+    lastLng: numeric('last_lng', { precision: 9, scale: 6, mode: 'number' }),
+    lastAt: timestamp('last_at', { withTimezone: true }),
+    lastAccuracyM: integer('last_accuracy_m'),
+    gpsKm: numeric('gps_km', { precision: 8, scale: 2, mode: 'number' }).notNull().default(0), // measured: validated points
+    roadKm: numeric('road_km', { precision: 8, scale: 2, mode: 'number' }), // estimated: road route start → site
+    roadMethod: varchar('road_method', { length: 12 }), // road | estimated
+    validPoints: integer('valid_points').notNull().default(0),
+    rejectedPoints: integer('rejected_points').notNull().default(0),
+    startedBy: integer('started_by').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    uniqueIndex('tracking_sessions_ref_uq').on(t.ref),
+    uniqueIndex('tracking_sessions_one_active_uq').on(t.callId, t.engineerId).where(sql`${t.status} = 'Active'`),
+    index('tracking_sessions_engineer_idx').on(t.engineerId, t.startedAt),
+    index('tracking_sessions_call_idx').on(t.callId),
+    index('tracking_sessions_active_idx').on(t.status).where(sql`${t.status} = 'Active'`),
+    check('tracking_sessions_status_check', inList(t.status, TRACKING_SESSION_STATUSES)),
+  ],
 );

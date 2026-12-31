@@ -15,6 +15,7 @@ import { scheduledDnImport } from './erpnext/dn-assets.js';
 import { runEmployeeSync } from './erpnext/employee-sync.js';
 import { scanAssignments } from './erpnext/assign-sync.js';
 import { healthCheck as emailHealthCheck } from './email/accounts.service.js';
+import { cleanupSessions as gpsCleanup } from './gps/gps.service.js';
 
 const config = loadConfig();
 assertSessionSecret(config);
@@ -94,6 +95,8 @@ if (config.env !== 'test') {
     30 * 60_000,
   ).unref();
   setInterval(() => void scheduledDnImport({ db, erp: config.erpnext }).catch((e) => (console.error('[dn-assets]', e), jobFailed('ERPNext Delivery Note → Asset import', 'Assets', e))), 30 * 60_000).unref();
+  // Live tracking: close sessions whose call ended, engineer was reassigned, or GPS went silent
+  setInterval(() => void gpsCleanup(db).catch((e) => jobFailed('GPS tracking session clean-up', 'Live Location', e)), 5 * 60_000).unref();
   // Email Account Manager: health of every monitored mailbox (alerts through the Error Log, deduplicated)
   const emailHealth = () => void emailHealthCheck(db).catch((e) => jobFailed('Email account health check', 'Email', e));
   setTimeout(emailHealth, 3 * 60_000).unref();

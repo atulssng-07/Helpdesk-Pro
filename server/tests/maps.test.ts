@@ -10,7 +10,8 @@ const OFFICE = { lat: 30.3345, lng: 78.0107 }; // Dehradun
 const SITE = { lat: 29.8649, lng: 77.8966 }; // Roorkee, ~53 km straight
 
 async function setup(env: Record<string, string> = {}) {
-  const t = testApp(env);
+  // Customer links are built only from the configured public address
+  const t = testApp({ PUBLIC_URL: 'https://helpdesk.dreamzcraft.test', ...env });
   const { app } = t;
   await makeUser('nitin', 'test-pass-123', true, 'Admin');
   const admin = await loggedIn(app, 'nitin');

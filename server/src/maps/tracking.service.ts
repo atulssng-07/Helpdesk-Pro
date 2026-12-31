@@ -16,6 +16,7 @@ import { notify } from '../notifications/notifications.service.js';
 import { directionsLink, metresBetween, round6, type Point } from './geo.js';
 import { roadDistance, routeLine } from './routing.js';
 import { baseOf, distanceToSite, ensureClaim, getTravelSettings, type MapsDeps } from './travel.service.js';
+import { addRoadDistance, endSession, getGpsSettings, myGpsStatus, startSession } from '../gps/gps.service.js';
 
 type Ctx = { userId: number };
 const MAX_ACCURACY_FOR_LAST = 500; // a worse fix is kept in the trail but does not move the marker
@@ -198,15 +199,23 @@ export async function tripAction(deps: MapsDeps, callId: number, raw: unknown, c
   if (i.action === 'start') {
     if (c.status === 'Completed') throw new HttpError(409, 'This call is Completed.');
     if (me.reachedAt) throw new HttpError(409, 'You already reached this site.');
+    const gps = await getGpsSettings(db);
+    if (gps.enabled && gps.requireDevice) {
+      const st = await myGpsStatus(db, e.id);
+      if (!st.device) throw new HttpError(409, 'Your phone is not registered for GPS tracking. Ask the office to register it (Live Tracking → Devices).');
+      if (!st.receiving && !i.confirm) throw new HttpError(409, 'Background GPS is not arriving from your phone. Open Traccar Client and switch Service status ON, then try again. Start anyway?', undefined, { needsConfirm: true });
+    }
     await db.update(callEngineers).set({ onTheWayAt: now }).where(where);
+    const session = gps.enabled ? await startSession(db, callId, e.id, ctx.userId, here) : null;
     await logIt(`${e.engineerName} is on the way.`);
     await notify(db, team, { kind: 'trip.started', title: `${e.engineerName} on the way: ${c.callNo}`, body: `${site?.siteName ?? 'Site'}${site?.city ? `, ${site.city}` : ''}.`, link: `/calls/${callId}`, refModule: 'Call', refId: callId }, ctx.userId);
-    return { onTheWayAt: now, reachedAt: null };
+    return { onTheWayAt: now, reachedAt: null, trackingRef: session?.ref ?? null };
   }
 
   if (i.action === 'cancel') {
     if (me.reachedAt) throw new HttpError(409, 'You already reached this site.');
     await db.update(callEngineers).set({ onTheWayAt: null }).where(where);
+    await endSession(db, callId, e.id, 'Cancelled', 'Trip stopped by engineer');
     await logIt(`${e.engineerName} stopped the trip (pressed by mistake or plan changed).`);
     return { onTheWayAt: null, reachedAt: null };
   }
@@ -222,6 +231,8 @@ export async function tripAction(deps: MapsDeps, callId: number, raw: unknown, c
     }
   }
   await db.update(callEngineers).set({ onTheWayAt: me.onTheWayAt ?? now, reachedAt: now, reachedDistanceM: distanceM }).where(where);
+  const ended = await endSession(db, callId, e.id, 'Completed', 'Reached site');
+  if (ended) void addRoadDistance(deps, ended.id).catch(() => undefined);
   const far = distanceM !== null && site && distanceM > site.geofenceM;
   await logIt(
     `${e.engineerName} reached the site${distanceM === null ? ' (site has no location yet)' : ` (${distanceM >= 1000 ? `${(distanceM / 1000).toFixed(1)} km` : `${distanceM} m`} from the pin${far ? ', outside the geo-fence: confirmed by engineer' : ''})`}.`,
@@ -264,6 +275,7 @@ export async function jobMap(deps: MapsDeps, callId: number, ctx: Ctx) {
     trip: { onTheWayAt: me.onTheWayAt, reachedAt: me.reachedAt, reachedDistanceM: me.reachedDistanceM },
     navigateUrl: pin ? directionsLink(pin) : null,
     callStatus: c!.status,
+    gps: await myGpsStatus(db, e.id),
   };
 }
 

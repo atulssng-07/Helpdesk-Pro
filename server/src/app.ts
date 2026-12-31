@@ -57,6 +57,10 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
   // Email bodies (rich text) may be larger than other forms
   const smallJson = express.json({ limit: '100kb' });
   const emailJson = express.json({ limit: '2mb' });
+  // Traccar Client (phones): JSON batches after being offline, or OsmAnd form posts
+  const gpsJson = express.json({ limit: '1mb', type: () => true });
+  const gpsForm = express.urlencoded({ extended: false, limit: '100kb' });
+  app.use('/api/integrations/traccar', (req, res, next) => ((req.get('content-type') ?? '').includes('x-www-form-urlencoded') ? gpsForm : req.method === 'POST' && Number(req.get('content-length') ?? 0) > 0 ? gpsJson : (_q: unknown, _r: unknown, n: () => void) => n())(req, res, next));
   app.use((req, res, next) => (/^\/api\/customers\/\d+\/email$|^\/api\/settings\/company\/logo\/|^\/api\/service-reports\/\d+\/signatures\//.test(req.path) ? emailJson : smallJson)(req, res, next));
 
   const PgStore = connectPgSimple(session);

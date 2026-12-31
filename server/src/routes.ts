@@ -11,7 +11,7 @@ import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './set
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
 import type { LystlocFetch } from './performance/lystloc-adapter.js';
-import { Router, type Request } from 'express';
+import { Router, type Request, type Response as ExpressResponse } from 'express';
 import { z } from 'zod';
 import { checkCredentials, checkPassword, requireLogin, toPublicUser } from './auth/auth.js';
 import { checkLock, checkReset, clearFails, doReset, recordFail, requestReset, resetAvailable } from './auth/recovery.js';
@@ -29,6 +29,7 @@ import { can, canOnTicket, level, refuse, type Action, type Doctype } from './au
 import { assertAdminLeft, changeOwnPassword, createUser, listUsers, resetPassword, updateUser } from './users/users.service.js';
 import * as onb from './users/onboarding.service.js';
 import * as emailAcc from './email/accounts.service.js';
+import * as gps from './gps/gps.service.js';
 import { TESTS as TEST_KEYS } from './email/diagnostics.js';
 import { createRole, deleteProfile, deleteRole, listProfiles, listRoles, saveProfile, updateRole } from './users/roles.service.js';
 import type { Config } from './config.js';
@@ -294,6 +295,14 @@ export function apiRoutes(
     res.setHeader('Cache-Control', 'no-store');
     res.json(await publicTrack(mapsDeps, String(req.params.token)));
   });
+
+  // --- Traccar Client on engineers' phones (device identifier = secret; no cookie) ---------
+  const traccar = async (req: Request, res: ExpressResponse) => {
+    const r = await gps.ingestTraccar(mapsDeps, req.query as Record<string, unknown>, req.body, req.ip ?? '');
+    res.json(r);
+  };
+  api.post('/integrations/traccar', rateLimit(3000, 60 * 60_000), traccar);
+  api.get('/integrations/traccar', rateLimit(3000, 60 * 60_000), traccar);
 
   // --- Lystloc (or another tracker) pushes engineer positions with an API key -------------
   api.post('/integrations/locations', rateLimit(600, 60 * 60_000), async (req, res) => {
@@ -2577,6 +2586,30 @@ export function apiRoutes(
   });
   api.post('/sites/:siteId/location/device', async (req, res) => {
     res.json(await saveLocationFromDevice(db, Number(req.params.siteId), req.body, { userId: req.user!.id, access: req.access! }));
+  });
+
+  // Live Engineer Tracking: devices, sessions, settings (read: Live Location; changes: Admin)
+  const gpsAdmin = (req: Request) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Only an Admin can change GPS devices and tracking settings.');
+  };
+  api.get('/live/gps/summary', async (_req, res) => res.json(await gps.trackingSummary(db)));
+  api.get('/live/gps/devices', async (_req, res) => res.json(await gps.listDevices(db, (await gps.getGpsSettings(db)).staleMinutes)));
+  api.post('/live/gps/devices', async (req, res) => (gpsAdmin(req), res.status(201).json({ ...(await gps.registerDevice(db, req.body, req.user!)), serverUrl: config.maps.publicUrl ? `${config.maps.publicUrl}/api/integrations/traccar` : null })));
+  api.get('/live/gps/devices/:devId', async (req, res) => res.json(await gps.deviceDetail(db, id(req, 'devId', 'Device'))));
+  api.post('/live/gps/devices/:devId/replace', async (req, res) => {
+    gpsAdmin(req);
+    const d = await gps.deviceDetail(db, id(req, 'devId', 'Device'));
+    res.status(201).json({ ...(await gps.registerDevice(db, { ...(req.body as object), engineerId: d.device.engineerId }, req.user!, { replace: true })), serverUrl: config.maps.publicUrl ? `${config.maps.publicUrl}/api/integrations/traccar` : null });
+  });
+  api.post('/live/gps/devices/:devId/disable', async (req, res) => (gpsAdmin(req), res.json(await gps.setDeviceStatus(db, id(req, 'devId', 'Device'), 'disable', req.user!, String((req.body as { reason?: unknown } | undefined)?.reason ?? '')))));
+  api.post('/live/gps/devices/:devId/enable', async (req, res) => (gpsAdmin(req), res.json(await gps.setDeviceStatus(db, id(req, 'devId', 'Device'), 'enable', req.user!))));
+  api.get('/live/gps/sessions', async (req, res) => res.json(await gps.listSessions(db, req.query as Record<string, unknown>)));
+  api.get('/live/gps/sessions/:sessId', async (req, res) => res.json(await gps.sessionDetail(db, id(req, 'sessId', 'Tracking session'))));
+  api.get('/live/gps/settings', async (_req, res) => res.json({ settings: await gps.getGpsSettings(db), serverUrl: config.maps.publicUrl ? `${config.maps.publicUrl}/api/integrations/traccar` : null }));
+  api.put('/live/gps/settings', async (req, res) => (gpsAdmin(req), res.json(await gps.saveGpsSettings(db, req.body))));
+  api.get('/my/gps-status', async (req, res) => {
+    const [e] = await db.select({ id: engineers.id }).from(engineers).where(and(eq(engineers.userId, req.user!.id), isNull(engineers.deletedAt))).limit(1);
+    res.json(e ? await gps.myGpsStatus(db, e.id) : { device: null, receiving: false, ageMinutes: null, requireDevice: false, enabled: false });
   });
 
   // Live map (coordinator)

@@ -29,7 +29,7 @@ import {
   type LucideIcon,
   FileCheck2,
   PhoneCall,
-  ScanBarcode, MessageSquareHeart, FolderKanban, ShieldAlert } from 'lucide-react';
+  ScanBarcode, MessageSquareHeart, FolderKanban, ShieldAlert, Route, Smartphone } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, NavLink, useLocation, useNavigate } from 'react-router';
 import { api, type User } from '../api';
@@ -71,10 +71,18 @@ const GROUPS: Group[] = [
     title: 'Field',
     items: [
       { to: '/engineers', label: 'Engineers', icon: HardHat, show: (u) => read(u, 'Engineer') },
-      { to: '/live', label: 'Live Map', icon: MapIcon, show: (u) => read(u, 'Live Location') },
       { to: '/lystloc', label: 'Attendance', icon: UserCheck, show: (u) => read(u, 'Attendance') },
       { to: '/performance', label: 'Performance', icon: BarChart3, show: (u) => read(u, 'Engineer Performance') && !u.engineerId },
       { to: '/travel', label: 'Travel', icon: Car, show: (u) => read(u, 'Travel Allowance') },
+    ],
+  },
+  {
+    title: 'Live Tracking',
+    items: [
+      { to: '/live', label: 'Live Map', icon: MapIcon, show: (u) => read(u, 'Live Location') },
+      { to: '/tracking/sessions', label: 'Tracking Sessions', icon: Route, show: (u) => read(u, 'Live Location') && !u.engineerId },
+      { to: '/tracking/devices', label: 'GPS Devices', icon: Smartphone, show: (u) => read(u, 'Live Location') && !u.engineerId },
+      { to: '/tracking/settings', label: 'Tracking Settings', icon: Settings, show: (u) => u.isAdmin },
     ],
   },
   {

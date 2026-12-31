@@ -779,7 +779,10 @@ export type JobMap = {
   trip: { onTheWayAt: string | null; reachedAt: string | null; reachedDistanceM: number | null };
   navigateUrl: string | null;
   callStatus: string;
+  gps?: GpsStatus;
 };
+/** Background GPS (Traccar Client) for the signed-in engineer. */
+export type GpsStatus = { device: { status: string; lastOnlineAt: string | null; batteryPct: number | null; hint: string } | null; receiving: boolean; ageMinutes: number | null; requireDevice: boolean; enabled: boolean };
 
 export type LiveEngineer = {
   id: number;

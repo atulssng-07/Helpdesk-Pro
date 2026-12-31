@@ -85,8 +85,8 @@ export function TripCard({ callId, onChanged }: { callId: number; onChanged?: ()
       await load();
       onChanged?.();
     } catch (err) {
-      if (err instanceof ApiError && err.data.needsConfirm && action === 'reached') {
-        if (window.confirm(err.message)) return void trip('reached', true);
+      if (err instanceof ApiError && err.data.needsConfirm && (action === 'reached' || action === 'start')) {
+        if (window.confirm(err.message)) return void trip(action, true);
       } else setError(err instanceof ApiError ? (err.fields.form ?? err.message) : (err as Error).message);
     } finally {
       setBusy('');
@@ -152,6 +152,16 @@ export function TripCard({ callId, onChanged }: { callId: number; onChanged?: ()
         )}
       </div>
 
+      {job.gps?.enabled && !done && (job.gps.device || job.gps.requireDevice) && (
+        <p className={`gps-line ${job.gps.receiving ? 'ok' : 'warn'}`}>
+          {job.gps.device
+            ? job.gps.receiving
+              ? `🛰 Background GPS on (Traccar Client${job.gps.device.batteryPct != null ? `, battery ${job.gps.device.batteryPct}%` : ''}). You can close this page while travelling.`
+              : `🛰 No GPS from Traccar Client${job.gps.ageMinutes != null ? ` for ${job.gps.ageMinutes} min` : ' yet'}: open Traccar Client and switch Service status ON.`
+            : '🛰 Your phone is not registered for GPS tracking. Ask the office.'}
+          {onTheWay && ' Location is shared only during this trip.'}
+        </p>
+      )}
       {onTheWay && (
         <p className="trip-banner">
           {sharingHere ? '📡 Sharing your location with the office and the customer' : 'Trip started'} since {hhmm(job.trip.onTheWayAt!)}.
