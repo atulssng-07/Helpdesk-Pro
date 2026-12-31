@@ -85,7 +85,7 @@ export async function requestReset(db: Db, rawEmail: unknown, publicUrl: string,
 <p style="color:#616e7c;font-size:13px">This link works once, for ${RESET_MINUTES} minutes. If you did not ask for this, ignore this email — your password stays the same.</p>
 <p style="color:#616e7c;font-size:13px">${esc(names.companyName)}</p></div>`;
   try {
-    await sendSystemMail(user.email, subject, html, text);
+    await sendSystemMail(user.email, subject, html, text, { source: 'Password reset' });
   } catch (err) {
     // Logged without the link; the person sees the same answer either way
     console.error('Password reset email failed:', err instanceof Error ? err.message : err);

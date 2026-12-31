@@ -379,6 +379,13 @@
       "when": 1798631142329,
       "tag": "0053_user_onboarding",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1798632959937,
+      "tag": "0054_email_accounts",
+      "breakpoints": true
     }
   ]
 }

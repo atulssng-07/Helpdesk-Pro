@@ -14,6 +14,7 @@ import { startEscalationScheduler, stopEscalationScheduler } from './escalations
 import { scheduledDnImport } from './erpnext/dn-assets.js';
 import { runEmployeeSync } from './erpnext/employee-sync.js';
 import { scanAssignments } from './erpnext/assign-sync.js';
+import { healthCheck as emailHealthCheck } from './email/accounts.service.js';
 
 const config = loadConfig();
 assertSessionSecret(config);
@@ -93,6 +94,10 @@ if (config.env !== 'test') {
     30 * 60_000,
   ).unref();
   setInterval(() => void scheduledDnImport({ db, erp: config.erpnext }).catch((e) => (console.error('[dn-assets]', e), jobFailed('ERPNext Delivery Note → Asset import', 'Assets', e))), 30 * 60_000).unref();
+  // Email Account Manager: health of every monitored mailbox (alerts through the Error Log, deduplicated)
+  const emailHealth = () => void emailHealthCheck(db).catch((e) => jobFailed('Email account health check', 'Email', e));
+  setTimeout(emailHealth, 3 * 60_000).unref();
+  setInterval(emailHealth, 30 * 60_000).unref();
   setTimeout(cleanup, 60_000).unref();
   setInterval(cleanup, 24 * 60 * 60_000).unref();
   // Escalation Matrix scheduler (no-op unless ESCALATION_ENGINE_ENABLED and ESCALATION_SCHEDULER_ENABLED are true)

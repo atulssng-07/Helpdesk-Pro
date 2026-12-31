@@ -11,7 +11,6 @@
 import { fieldReadable } from '../auth/permissions.js';
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
 import { readFile } from 'node:fs/promises';
-import nodemailer from 'nodemailer';
 import sanitizeHtml from 'sanitize-html';
 import { z } from 'zod';
 import type { Db } from '../db/client.js';
@@ -21,7 +20,8 @@ import { HttpError, invalid, notFound } from '../lib/errors.js';
 import { isValidMobile, normalizePhone } from '../lib/phone.js';
 import { storedPath } from '../attachments/attachments.service.js';
 import { customerSummaryPdf } from './print.js';
-import { createGraphSender, type GraphSettings } from './graph.js';
+import type { GraphSettings } from './graph.js';
+import { configureRuntime, fromChoices, mailReady as runtimeReady, sendLogged } from '../email/runtime.js';
 
 export type MailMessage = {
   from: string;
@@ -38,39 +38,17 @@ export type MailMessage = {
 export type MailSender = (m: MailMessage) => Promise<{ messageId: string }>;
 type MailSettings = { host: string; port: number; secure: boolean; user: string; pass: string; from: string[]; graph?: GraphSettings | null };
 
-let sender: MailSender | null = null;
-let fromList: string[] = [];
-
-/** Called once at start-up (or by tests with a fake). */
+/** Called once at start-up (or by tests with a fake). Accounts from the Email Account Manager are added by the runtime. */
 export function configureMail(mail: MailSettings, fake?: MailSender) {
-  fromList = mail.from.length ? mail.from : fake ? ['Dreamzcraft Service <service@dreamzcraft.test>'] : [];
-  if (fake) {
-    sender = fake;
-    return;
-  }
-  // Microsoft 365 through Graph (app login), when set
-  if (mail.graph) {
-    sender = fromList.length ? createGraphSender(mail.graph) : null;
-    return;
-  }
-  if (!mail.host || !mail.user || !mail.pass) {
-    sender = null;
-    return;
-  }
-  const t = nodemailer.createTransport({ host: mail.host, port: mail.port, secure: mail.secure, auth: { user: mail.user, pass: mail.pass }, connectionTimeout: 15_000, socketTimeout: 30_000 });
-  sender = async (m) => {
-    const r = await t.sendMail(m);
-    return { messageId: String(r.messageId ?? '') };
-  };
+  configureRuntime(mail, fake);
 }
 
-/** Can the server send email at all (SMTP or Microsoft 365)? */
-export const mailReady = () => !!sender && fromList.length > 0;
+/** Can the server send email at all (any account, or the .env mailbox)? */
+export const mailReady = () => runtimeReady();
 
-/** A system email (password reset…) from the first allowed sender address. */
-export async function sendSystemMail(to: string, subject: string, html: string, text: string) {
-  if (!sender || !fromList.length) throw new Error('Email is not configured.');
-  return sender({ from: fromList[0]!, to: [to], cc: [], bcc: [], subject, html, text, attachments: [] });
+/** A system email (password reset…) from the default outgoing mailbox; logged in the email queue. */
+export async function sendSystemMail(to: string, subject: string, html: string, text: string, opts: { source?: string; retryable?: boolean } = {}) {
+  return sendLogged({ to: [to], cc: [], bcc: [], subject, html, text, attachments: [] }, { source: opts.source ?? 'System', retryable: opts.retryable ?? false, system: true });
 }
 
 type Viewer = { userId: number; access: Access };
@@ -150,8 +128,8 @@ export async function emailContext(db: Db, customerId: number, v: Viewer, ticket
     }
   }
   return {
-    configured: !!sender,
-    from: fromList,
+    configured: runtimeReady(),
+    from: await fromChoices(),
     customerName: c.customerName,
     contacts: people,
     signature: me?.signature ?? '',
@@ -206,7 +184,8 @@ const bare = (addr: string) => (addr.match(/<([^>]+)>/)?.[1] ?? addr).trim();
 export async function sendEmail(db: Db, uploadDir: string, customerId: number, raw: unknown, v: Viewer) {
   if (!can(v, 'email')) throw refuse(v, 'Send email');
   const customer = await loadCustomer(db, customerId);
-  if (!sender) throw new HttpError(409, 'Email is not set up yet. Ask the Admin to fill MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET and MAIL_FROM (Microsoft 365) in .env and restart.');
+  if (!runtimeReady()) throw new HttpError(409, 'Email is not set up yet. Ask the Admin to add an account in Settings → Email Account Manager (or fill MS_* / SMTP_* in .env).');
+  const fromList = await fromChoices();
   const parsed = emailSchema.safeParse(raw ?? {});
   if (!parsed.success) throw invalid({ form: 'The form data is not valid.' });
   const i = parsed.data;
@@ -279,7 +258,7 @@ export async function sendEmail(db: Db, uploadDir: string, customerId: number, r
     userId: v.userId,
   };
   try {
-    const r = await sender(msg);
+    const r = await sendLogged(msg, { source: 'Customer email', userId: v.userId });
     const [row] = await db.insert(communications).values({ ...base, status: 'Sent', messageId: r.messageId.slice(0, 300) }).returning();
     return row!;
   } catch (err) {

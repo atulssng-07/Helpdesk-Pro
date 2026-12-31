@@ -2661,3 +2661,147 @@ export const userAccountEvents = pgTable(
   },
   (t) => [index('user_account_events_user_idx').on(t.userId, t.at), index('user_account_events_action_idx').on(t.action, t.at)],
 );
+
+// ---- Email Account Manager ----------------------------------------------------------------------------------------
+// The app's own mailboxes (system mail: invitations, resets, alerts, customer emails). Secrets are AES-256-GCM
+// encrypted (key: EMAIL_ENCRYPTION_KEY or derived from SESSION_SECRET) and never sent to the browser.
+// The .env mailbox (MS_* / SMTP_*) stays as the fallback and shows as a read-only account.
+
+export const EMAIL_PROVIDERS = ['Microsoft 365', 'Outlook', 'Gmail', 'Google Workspace', 'Custom SMTP / IMAP'] as const;
+export const EMAIL_PURPOSES = ['General Company Email', 'Customer Support', 'Sales', 'Accounts', 'Purchase', 'Notifications', 'HR', 'Employee Communication', 'Management', 'Other'] as const;
+export const EMAIL_AUTH_METHODS = ['OAuth (Microsoft 365 app)', 'Password / App Password', 'No authentication'] as const;
+
+export const emailAccounts = pgTable(
+  'email_accounts',
+  {
+    id: serial('id').primaryKey(),
+    name: varchar('name', { length: 140 }).notNull(),
+    email: varchar('email', { length: 200 }).notNull(),
+    company: varchar('company', { length: 140 }).notNull().default(''),
+    provider: varchar('provider', { length: 30 }).notNull(),
+    purpose: varchar('purpose', { length: 40 }).notNull().default('Notifications'),
+    description: text('description').notNull().default(''),
+    displayName: varchar('display_name', { length: 140 }).notNull().default(''),
+    replyTo: varchar('reply_to', { length: 200 }).notNull().default(''),
+    enabled: boolean('enabled').notNull().default(true),
+    isDefaultOutgoing: boolean('is_default_outgoing').notNull().default(false),
+    isDefaultIncoming: boolean('is_default_incoming').notNull().default(false),
+    // Authentication
+    authMethod: varchar('auth_method', { length: 40 }).notNull(),
+    tenantId: varchar('tenant_id', { length: 100 }).notNull().default(''),
+    clientId: varchar('client_id', { length: 100 }).notNull().default(''),
+    clientSecretEnc: text('client_secret_enc'),
+    username: varchar('username', { length: 200 }).notNull().default(''),
+    passwordEnc: text('password_enc'),
+    // Outgoing (SMTP or Microsoft Graph)
+    outgoingEnabled: boolean('outgoing_enabled').notNull().default(true),
+    smtpHost: varchar('smtp_host', { length: 200 }).notNull().default(''),
+    smtpPort: integer('smtp_port').notNull().default(587),
+    smtpSecurity: varchar('smtp_security', { length: 10 }).notNull().default('STARTTLS'), // SSL | STARTTLS | None
+    smtpAuthRequired: boolean('smtp_auth_required').notNull().default(true),
+    alwaysBcc: varchar('always_bcc', { length: 200 }).notNull().default(''),
+    // Incoming (IMAP or Microsoft Graph) — tests and preview only for now
+    incomingEnabled: boolean('incoming_enabled').notNull().default(false),
+    imapHost: varchar('imap_host', { length: 200 }).notNull().default(''),
+    imapPort: integer('imap_port').notNull().default(993),
+    imapSecurity: varchar('imap_security', { length: 10 }).notNull().default('SSL'),
+    imapFolder: varchar('imap_folder', { length: 200 }).notNull().default('INBOX'),
+    validateCert: boolean('validate_cert').notNull().default(true),
+    // Signature / footer appended to mail sent from this account
+    signatureEnabled: boolean('signature_enabled').notNull().default(false),
+    signatureHtml: text('signature_html').notNull().default(''),
+    footerEnabled: boolean('footer_enabled').notNull().default(false),
+    footerHtml: text('footer_html').notNull().default(''),
+    // Advanced
+    timeoutSeconds: integer('timeout_seconds').notNull().default(20),
+    maxAttachmentMb: integer('max_attachment_mb').notNull().default(20),
+    healthMonitoring: boolean('health_monitoring').notNull().default(true),
+    errorRecipient: varchar('error_recipient', { length: 200 }).notNull().default(''),
+    // Status (written by tests, sending and health checks)
+    connectionStatus: varchar('connection_status', { length: 20 }).notNull().default('Not tested'), // Connected | Failed | Warning | Not tested
+    healthStatus: varchar('health_status', { length: 30 }).notNull().default('Not checked'),
+    healthCheckedAt: timestamp('health_checked_at', { withTimezone: true }),
+    lastTestAt: timestamp('last_test_at', { withTimezone: true }),
+    lastSentAt: timestamp('last_sent_at', { withTimezone: true }),
+    lastIncomingCheckAt: timestamp('last_incoming_check_at', { withTimezone: true }),
+    lastError: text('last_error').notNull().default(''),
+    lastErrorAt: timestamp('last_error_at', { withTimezone: true }),
+    tokenExpiresAt: timestamp('token_expires_at', { withTimezone: true }),
+    grantedScopes: varchar('granted_scopes', { length: 500 }).notNull().default(''),
+    lastAuthAt: timestamp('last_auth_at', { withTimezone: true }),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    updatedBy: integer('updated_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('email_accounts_name_uq').on(sql`lower(${t.name})`),
+    uniqueIndex('email_accounts_default_out_uq').on(t.isDefaultOutgoing).where(sql`${t.isDefaultOutgoing}`),
+    uniqueIndex('email_accounts_default_in_uq').on(t.isDefaultIncoming).where(sql`${t.isDefaultIncoming}`),
+  ],
+);
+
+/** Every email the app sends (the app's email queue). Bodies are kept only for safe, retryable mail. */
+export const emailLog = pgTable(
+  'email_log',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    accountId: integer('account_id').references(() => emailAccounts.id, { onDelete: 'set null' }), // null = .env mailbox
+    accountLabel: varchar('account_label', { length: 200 }).notNull().default(''),
+    sender: varchar('sender', { length: 300 }).notNull().default(''),
+    recipients: text('recipients').notNull().default(''),
+    subject: varchar('subject', { length: 500 }).notNull().default(''),
+    source: varchar('source', { length: 60 }).notNull().default('System'), // module that sent it
+    status: varchar('status', { length: 15 }).notNull().default('Queued'), // Queued | Sending | Sent | Failed | Cancelled
+    delivery: varchar('delivery', { length: 60 }).notNull().default(''), // e.g. "Accepted by Microsoft 365"
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error').notNull().default(''),
+    messageId: varchar('message_id', { length: 300 }).notNull().default(''),
+    retryable: boolean('retryable').notNull().default(false),
+    body: jsonb('body'), // { html, text, cc, bcc, replyTo } only when retryable
+    errorCode: varchar('error_code', { length: 20 }).notNull().default(''), // linked Error Log code
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
+    sentAt: timestamp('sent_at', { withTimezone: true }),
+  },
+  (t) => [index('email_log_created_idx').on(t.createdAt), index('email_log_status_idx').on(t.status, t.createdAt), index('email_log_account_idx').on(t.accountId, t.createdAt)],
+);
+
+/** Connection test results (one row per test; a diagnostics run shares runId). */
+export const emailTestRuns = pgTable(
+  'email_test_runs',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    runId: varchar('run_id', { length: 40 }).notNull(),
+    accountId: integer('account_id').references(() => emailAccounts.id, { onDelete: 'cascade' }), // null = .env mailbox
+    test: varchar('test', { length: 60 }).notNull(),
+    result: varchar('result', { length: 20 }).notNull(), // Successful | Failed | Warning | Not Applicable | Not Configured
+    startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+    finishedAt: timestamp('finished_at', { withTimezone: true }).notNull(),
+    ms: integer('ms').notNull().default(0),
+    code: varchar('code', { length: 60 }).notNull().default(''),
+    message: text('message').notNull().default(''),
+    solution: text('solution').notNull().default(''),
+    field: varchar('field', { length: 60 }).notNull().default(''),
+    runBy: integer('run_by').references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [index('email_test_runs_acc_idx').on(t.accountId, t.startedAt)],
+);
+
+/** Configuration audit (credentials: only "changed", never the value). */
+export const emailAccountAudit = pgTable(
+  'email_account_audit',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    accountId: integer('account_id').references(() => emailAccounts.id, { onDelete: 'cascade' }),
+    action: varchar('action', { length: 40 }).notNull(),
+    field: varchar('field', { length: 60 }).notNull().default(''),
+    previous: text('previous').notNull().default(''),
+    next: text('next').notNull().default(''),
+    byUser: integer('by_user').references(() => users.id, { onDelete: 'set null' }),
+    ip: varchar('ip', { length: 64 }).notNull().default(''),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('email_account_audit_acc_idx').on(t.accountId, t.at)],
+);

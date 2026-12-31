@@ -26,6 +26,7 @@ const schema = z.object({
   PORT: int(3000),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required, e.g. postgres://helpdesk:password@localhost:5432/helpdesk'),
   SESSION_SECRET: z.string().default(''),
+  EMAIL_ENCRYPTION_KEY: z.string().default(''),
   COOKIE_SECURE: bool(false), // true once the app is served over HTTPS
   TRUST_PROXY: bool(false), // true when behind nginx / a load balancer
   APP_TIMEZONE: z.string().default('Asia/Kolkata'),
@@ -123,6 +124,8 @@ export type Config = {
   port: number;
   databaseUrl: string;
   sessionSecret: string;
+  /** Key material for email account secrets (EMAIL_ENCRYPTION_KEY, or derived from SESSION_SECRET). */
+  emailKey: string;
   cookieSecure: boolean;
   uploadDir: string;
   vapid: { publicKey: string; privateKey: string; subject: string };
@@ -176,6 +179,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: e.PORT,
     databaseUrl: e.DATABASE_URL,
     sessionSecret: e.SESSION_SECRET || (e.NODE_ENV === 'test' ? 'test-only-session-secret-not-for-real-use' : ''),
+    emailKey: e.EMAIL_ENCRYPTION_KEY || e.SESSION_SECRET || (e.NODE_ENV === 'test' ? 'test-only-session-secret-not-for-real-use' : ''),
     cookieSecure: e.COOKIE_SECURE,
     uploadDir: e.UPLOAD_DIR,
     vapid: { publicKey: e.VAPID_PUBLIC_KEY, privateKey: e.VAPID_PRIVATE_KEY, subject: e.VAPID_SUBJECT },
