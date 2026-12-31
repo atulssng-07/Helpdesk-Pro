@@ -42,6 +42,8 @@ const AssetList = lazy(() => import('./pages/AssetList').then((m) => ({ default:
 const Engineer360 = lazy(() => import('./pages/Engineer360').then((m) => ({ default: m.Engineer360 })));
 const ErpEmployeeSync = lazy(() => import('./pages/settings/ErpEmployeeSync').then((m) => ({ default: m.ErpEmployeeSync })));
 const ErrorLogs = lazy(() => import('./pages/ErrorLogs').then((m) => ({ default: m.ErrorLogs })));
+const EmailAccounts = lazy(() => import('./pages/email/EmailAccounts').then((m) => ({ default: m.EmailAccounts })));
+const EmailAccountForm = lazy(() => import('./pages/email/EmailAccountForm').then((m) => ({ default: m.EmailAccountForm })));
 const UserAccess = lazy(() => import('./pages/settings/UserAccess').then((m) => ({ default: m.UserAccess })));
 const ErrorManagement = lazy(() => import('./pages/settings/ErrorManagement').then((m) => ({ default: m.ErrorManagement })));
 const AssetImport = lazy(() => import('./pages/AssetImport').then((m) => ({ default: m.AssetImport })));
@@ -294,6 +296,8 @@ export function App() {
           <Route path="/settings/erp-wo-sync" element={page(<ErpWoSync />)} />
           <Route path="/settings/error-management" element={page(<ErrorManagement />)} />
           <Route path="/settings/user-access" element={page(<UserAccess />)} />
+          <Route path="/settings/email-accounts" element={page(<EmailAccounts />)} />
+          <Route path="/settings/email-accounts/:acc" element={page(<EmailAccountForm />)} />
           <Route path="/settings/erp-employee-sync" element={page(<ErpEmployeeSync />)} />
           <Route path="/system/error-logs" element={page(<ErrorLogs />)} />
           <Route path="/settings/feedback" element={page(<FeedbackSettingsPage />)} />

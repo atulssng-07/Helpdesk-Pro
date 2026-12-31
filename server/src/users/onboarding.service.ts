@@ -171,7 +171,7 @@ export async function sendInvitation(d: OnbDeps, userId: number, me: User, opts:
   if (delivery === 'email') {
     const m = inviteMail(d, user, link, s.inviteExpiryHours, me.fullName || 'Your administrator');
     try {
-      await sendSystemMail(user.email, m.subject, m.html, m.text);
+      await sendSystemMail(user.email, m.subject, m.html, m.text, { source: 'User invitation' });
       await d.db.update(userInvitations).set({ status: 'Sent', sentAt: new Date() }).where(eq(userInvitations.id, inv.id));
       await event(d.db, user.id, resend ? 'invitation_resent' : 'invitation_sent', `Emailed to ${user.email}; valid ${s.inviteExpiryHours} h`, me.id);
       return { status: 'Sent', emailed: true, email: user.email, expiresAt: inv.expiresAt, link: null as string | null };
@@ -323,7 +323,7 @@ export async function signUp(d: OnbDeps, raw: Record<string, unknown>, ip: strin
     const { token, inv } = await issue(d.db, u!, 'verify', 24, null, 'email');
     const link = verifyUrl(base, token);
     try {
-      await sendSystemMail(email, `Verify your email for ${d.names.appName}`, `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;max-width:520px"><p>Hello ${esc(fullName)},</p><p>Confirm your email to continue your ${esc(d.names.appName)} sign-up:</p><p style="margin:22px 0"><a href="${esc(link)}" style="background:#1d5fbf;color:#fff;text-decoration:none;padding:11px 20px;border-radius:8px;font-weight:600;display:inline-block">Verify my email</a></p><p style="color:#616e7c;font-size:13px">The link works once, for 24 hours.${s.adminApproval ? ' After that an administrator approves your account.' : ''}</p></div>`, `Hello ${fullName},\n\nVerify your email for ${d.names.appName}: ${link}\n\nThe link works once, for 24 hours.`);
+      await sendSystemMail(email, `Verify your email for ${d.names.appName}`, `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;max-width:520px"><p>Hello ${esc(fullName)},</p><p>Confirm your email to continue your ${esc(d.names.appName)} sign-up:</p><p style="margin:22px 0"><a href="${esc(link)}" style="background:#1d5fbf;color:#fff;text-decoration:none;padding:11px 20px;border-radius:8px;font-weight:600;display:inline-block">Verify my email</a></p><p style="color:#616e7c;font-size:13px">The link works once, for 24 hours.${s.adminApproval ? ' After that an administrator approves your account.' : ''}</p></div>`, `Hello ${fullName},\n\nVerify your email for ${d.names.appName}: ${link}\n\nThe link works once, for 24 hours.`, { source: 'Email verification' });
       await d.db.update(userInvitations).set({ status: 'Sent', sentAt: new Date() }).where(eq(userInvitations.id, inv.id));
     } catch (e) {
       await d.db.update(userInvitations).set({ status: 'Failed', failReason: e instanceof Error ? e.message.slice(0, 300) : '' }).where(eq(userInvitations.id, inv.id));

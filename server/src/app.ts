@@ -17,6 +17,8 @@ import { captureHttp } from './errors/http.js';
 import { apiRoutes } from './routes.js';
 import type { RoutingFetch } from './maps/routing.js';
 import { configureMail, type MailSender } from './communications/comms.service.js';
+import { configureEmailKey } from './email/crypto.js';
+import { setMailDb } from './email/runtime.js';
 
 export type AppDeps = {
   db: Db;
@@ -35,7 +37,9 @@ export function createApp({ db, pool, config, erpnextFetch, erpnextSleep, webDis
   // Phone notifications: real Web Push with the VAPID keys, or a fake in tests
   configurePush(config.vapid, pushSender);
   // Email: SMTP from .env, or a fake in tests
+  configureEmailKey(config.emailKey);
   configureMail(config.mail, mailSender);
+  setMailDb(db);
   // Error Log: write in the background to this database; mask configured secrets in every entry
   setErrorDb(db);
   registerSecrets(config);

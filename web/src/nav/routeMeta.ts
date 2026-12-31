@@ -86,6 +86,8 @@ const NODES: RouteNode[] = [
   R('/settings/guides', 'Module Instructions', '/settings', 'guides'),
   R('/settings/error-management', 'Error Management', '/settings'),
   R('/settings/user-access', 'User Access & Registration', '/settings'),
+  R('/settings/email-accounts', 'Email Account Manager', '/settings'),
+  R('/settings/email-accounts/:acc', 'Email Account', '/settings/email-accounts'),
   R('/settings/erp-employee-sync', 'ERPNext Employee Sync', '/settings'),
   R('/system/error-logs', 'Error Logs'),
   R('/users', 'User Management', '/settings', 'users', 'User'),

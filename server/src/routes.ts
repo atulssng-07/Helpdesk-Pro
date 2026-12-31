@@ -28,6 +28,8 @@ import { fieldReadable, loadAccess } from './auth/permissions.js';
 import { can, canOnTicket, level, refuse, type Action, type Doctype } from './auth/permissions.js';
 import { assertAdminLeft, changeOwnPassword, createUser, listUsers, resetPassword, updateUser } from './users/users.service.js';
 import * as onb from './users/onboarding.service.js';
+import * as emailAcc from './email/accounts.service.js';
+import { TESTS as TEST_KEYS } from './email/diagnostics.js';
 import { createRole, deleteProfile, deleteRole, listProfiles, listRoles, saveProfile, updateRole } from './users/roles.service.js';
 import type { Config } from './config.js';
 import { customer360, customerTimeline } from './dashboards/customer360.js';
@@ -1010,6 +1012,35 @@ export function apiRoutes(
     await onb.event(db, id(req, 'userId', 'User'), 'password_reset_sent', `Sent to ${u.email}`, req.user!.id);
     res.json({ ok: true, message: `A password reset link was sent to ${u.email} (valid 30 minutes).` });
   });
+  // ---- Email Account Manager (Admin only; secrets never leave the server) ----
+  const emailAdmin = (req: Request) => {
+    if (!req.access!.isAdmin) throw new HttpError(403, 'Only an Admin can manage email accounts.');
+  };
+  const accKey = (req: Request) => String(req.params.acc ?? '');
+  const emailTestLimit = rateLimit(40, 15 * 60_000);
+  api.get('/email-accounts', async (req, res) => (emailAdmin(req), res.json(await emailAcc.dashboard(db))));
+  api.get('/email-accounts/presets', async (req, res) => (emailAdmin(req), res.json(emailAcc.OPTIONS)));
+  api.get('/email-accounts/audit', async (req, res) => (emailAdmin(req), res.json(await emailAcc.auditTrail(db, null))));
+  api.get('/email-queue', async (req, res) => (emailAdmin(req), res.json(await emailAcc.queue(db, req.query as Record<string, unknown>))));
+  api.post('/email-queue/:logId/retry', rateLimit(30, 15 * 60_000), async (req, res) => (emailAdmin(req), res.json(await emailAcc.retryQueued(db, id(req, 'logId', 'Email'), req.user!))));
+  api.post('/email-accounts/health-check', emailTestLimit, async (req, res) => (emailAdmin(req), res.json(await emailAcc.healthCheck(db))));
+  api.post('/email-accounts', async (req, res) => (emailAdmin(req), res.status(201).json(await emailAcc.saveAccount(db, null, req.body, req.user!, req.ip ?? ''))));
+  api.get('/email-accounts/:acc', async (req, res) => (emailAdmin(req), res.json(await emailAcc.getAccount(db, accKey(req)))));
+  api.put('/email-accounts/:acc', async (req, res) => (emailAdmin(req), res.json(await emailAcc.saveAccount(db, accKey(req), req.body, req.user!, req.ip ?? ''))));
+  api.post('/email-accounts/:acc/enable', async (req, res) => (emailAdmin(req), res.json(await emailAcc.setEnabled(db, accKey(req), true, req.user!, req.ip ?? ''))));
+  api.post('/email-accounts/:acc/disable', async (req, res) => (emailAdmin(req), res.json(await emailAcc.setEnabled(db, accKey(req), false, req.user!, req.ip ?? ''))));
+  api.post('/email-accounts/:acc/default', async (req, res) => (emailAdmin(req), res.json(await emailAcc.setDefault(db, accKey(req), (req.body as { kind?: string } | undefined)?.kind === 'incoming' ? 'incoming' : 'outgoing', req.user!, req.ip ?? ''))));
+  api.post('/email-accounts/:acc/test', emailTestLimit, async (req, res) => {
+    emailAdmin(req);
+    const t = String((req.body as { test?: unknown } | undefined)?.test ?? 'all');
+    const keys = t === 'all' ? [...TEST_KEYS] : (TEST_KEYS as readonly string[]).includes(t) ? [t as (typeof TEST_KEYS)[number]] : null;
+    if (!keys) throw invalid({ test: 'Unknown test.' });
+    res.json(await emailAcc.runTests(db, accKey(req), keys, req.user!, req.ip ?? ''));
+  });
+  api.post('/email-accounts/:acc/test-email', rateLimit(10, 60 * 60_000), async (req, res) => (emailAdmin(req), res.json(await emailAcc.sendTestEmail(db, accKey(req), req.body, req.user!, req.ip ?? ''))));
+  api.get('/email-accounts/:acc/tests', async (req, res) => (emailAdmin(req), res.json(await emailAcc.testHistory(db, accKey(req)))));
+  api.get('/email-accounts/:acc/audit', async (req, res) => (emailAdmin(req), res.json(await emailAcc.auditTrail(db, accKey(req)))));
+
   api.get('/access-settings', async (req, res) => {
     if (!req.access!.isAdmin) throw new HttpError(403, 'Admin only.');
     const roleRows = await db.execute<{ id: number; name: string }>(sql`select id, name from roles where is_active order by name`);

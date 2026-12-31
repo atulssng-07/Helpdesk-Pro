@@ -44,6 +44,14 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     ],
   },
   {
+    title: 'Email & Communication',
+    links: [
+      { to: '/settings/email-accounts', label: 'Email Account Manager', hint: 'Mailboxes the app sends from, connection tests, health', adminOnly: true },
+      { to: '/settings/email-accounts?tab=queue', label: 'Email Queue', hint: 'Every email sent, failed emails, retry', adminOnly: true },
+      { to: '/system/error-logs?module=Email', label: 'Email Error Logs', hint: 'SMTP, OAuth, IMAP and sending errors', adminOnly: true },
+    ],
+  },
+  {
     title: 'Security',
     links: [
       { to: '/permissions', label: 'Role Permissions Manager', hint: 'Rules per role and document, levels, audit log, restore', doc: 'Role' },

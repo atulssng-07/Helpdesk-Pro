@@ -199,7 +199,7 @@ export async function processDeliveryOutbox(db: Db, _pool: pg.Pool, opts: Worker
   }
   const now = opts.now ?? new Date();
   const limit = Math.max(1, Math.min(opts.batchSize ?? 25, 100));
-  const mailFn: EmailSenderFn = opts.emailSender ?? sendSystemMail;
+  const mailFn: EmailSenderFn = opts.emailSender ?? ((to, subject, html, text) => sendSystemMail(to, subject, html, text, { source: 'Escalation' }));
 
   // Claim rows atomically using FOR UPDATE SKIP LOCKED with a unique fencing claimToken
   // stored in payload_snapshot so a stale worker resuming after lease expiry cannot overwrite
