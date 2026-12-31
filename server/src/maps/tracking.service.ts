@@ -17,6 +17,7 @@ import { directionsLink, metresBetween, round6, type Point } from './geo.js';
 import { roadDistance, routeLine } from './routing.js';
 import { baseOf, distanceToSite, ensureClaim, getTravelSettings, type MapsDeps } from './travel.service.js';
 import { addRoadDistance, endSession, getGpsSettings, myGpsStatus, startSession } from '../gps/gps.service.js';
+import { resolveLink } from '../gps/links.service.js';
 
 type Ctx = { userId: number };
 const MAX_ACCURACY_FOR_LAST = 500; // a worse fix is kept in the trail but does not move the marker
@@ -208,7 +209,7 @@ export async function tripAction(deps: MapsDeps, callId: number, raw: unknown, c
     await db.update(callEngineers).set({ onTheWayAt: now }).where(where);
     const session = gps.enabled ? await startSession(db, callId, e.id, ctx.userId, here) : null;
     await logIt(`${e.engineerName} is on the way.`);
-    await notify(db, team, { kind: 'trip.started', title: `${e.engineerName} on the way: ${c.callNo}`, body: `${site?.siteName ?? 'Site'}${site?.city ? `, ${site.city}` : ''}.`, link: `/calls/${callId}`, refModule: 'Call', refId: callId }, ctx.userId);
+    await notify(db, team, { kind: 'trip.started', title: `${e.engineerName} on the way: ${c.callNo}`, body: `${site?.siteName ?? 'Site'}${site?.city ? `, ${site.city}` : ''}. Send the customer the live tracking link (WhatsApp) from the call.`, link: `/calls/${callId}#tracking`, refModule: 'Call', refId: callId }, ctx.userId);
     return { onTheWayAt: now, reachedAt: null, trackingRef: session?.ref ?? null };
   }
 
@@ -396,55 +397,16 @@ export async function trail(db: Db, engineerId: number, date: string, timezone: 
   return { points: rows, gpsKm: Math.round(km * 10) / 10 };
 }
 
-// ---- Customer tracking link ------------------------------------------------------------
-
-export async function ensureTrackToken(db: Db, callId: number) {
-  const [c] = await db.select({ token: serviceCalls.trackToken }).from(serviceCalls).where(eq(serviceCalls.id, callId)).limit(1);
-  if (!c) throw notFound('Service call');
-  if (c.token) return c.token;
-  const token = newTrackToken();
-  await db.update(serviceCalls).set({ trackToken: token }).where(and(eq(serviceCalls.id, callId), isNull(serviceCalls.trackToken)));
-  const [again] = await db.select({ token: serviceCalls.trackToken }).from(serviceCalls).where(eq(serviceCalls.id, callId)).limit(1);
-  return again!.token!;
-}
-
-export async function resetTrackToken(db: Db, callId: number) {
-  const token = newTrackToken();
-  await db.update(serviceCalls).set({ trackToken: token }).where(eq(serviceCalls.id, callId));
-  return token;
-}
-
-/** What the link shows; the coordinator copies it or sends it on WhatsApp. */
-export async function trackShare(db: Db, callId: number, baseUrl: string) {
-  const token = await ensureTrackToken(db, callId);
-  const [row] = await db
-    .select({ callNo: serviceCalls.callNo, siteName: sites.siteName, contactName: contacts.contactName, mobile: contacts.mobile, date: serviceCalls.scheduledDate, slotStart: serviceCalls.slotStart })
-    .from(serviceCalls)
-    .innerJoin(sites, eq(sites.id, serviceCalls.siteId))
-    .leftJoin(contacts, eq(contacts.id, serviceCalls.contactId))
-    .where(eq(serviceCalls.id, callId))
-    .limit(1);
-  const url = `${baseUrl}/t/${token}`;
-  const message = `Namaste${row?.contactName ? ` ${row.contactName}` : ''}, your Dreamzcraft service visit ${row?.callNo} for ${row?.siteName} is booked${row?.date ? ` for ${row.date}${row.slotStart ? ` at ${row.slotStart}` : ''}` : ''}. Track the engineer live here: ${url}`;
-  const digits = (row?.mobile ?? '').replace(/\D/g, '');
-  const wa = digits.length === 10 ? `91${digits}` : digits.length === 12 && digits.startsWith('91') ? digits : '';
-  return { url, message, whatsappUrl: `https://wa.me/${wa}?text=${encodeURIComponent(message)}`, contactName: row?.contactName ?? null, contactMobile: row?.mobile ?? null };
-}
+// ---- Customer tracking link (links: ../gps/links.service.ts) -------------------------------------
 
 /** Public: customer's tracking page. Engineer position only while on the way to this site. */
-export async function publicTrack(deps: MapsDeps, token: string) {
+export async function publicTrack(deps: MapsDeps, token: string, visitor: { ip: string; ua: string } = { ip: '', ua: '' }) {
   const { db } = deps;
-  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) throw notFound('Link');
-  const [c] = await db.select().from(serviceCalls).where(and(eq(serviceCalls.trackToken, token), isNull(serviceCalls.deletedAt))).limit(1);
-  if (!c) throw notFound('Link');
-  // Link stops 24 hours after the visit is finished
-  const doneAt = c.status === 'Completed' ? c.completedAt : c.status === 'Cancelled' ? c.updatedAt : null;
-  if (doneAt && Date.now() - doneAt.getTime() > 86_400_000) throw new HttpError(410, 'This tracking link has expired. The visit is finished.');
-
+  const { call: c, settings: gs, expiresAt } = await resolveLink(db, token, visitor);
   const [site] = await db.select().from(sites).where(eq(sites.id, c.siteId)).limit(1);
   const [customer] = await db.select({ name: customers.customerName }).from(customers).where(eq(customers.id, c.customerId)).limit(1);
   const team = await db
-    .select({ id: engineers.id, name: engineers.engineerName, designation: engineers.designation, isLead: callEngineers.isLead, onTheWayAt: callEngineers.onTheWayAt, reachedAt: callEngineers.reachedAt, lat: engineers.lastLatitude, lng: engineers.lastLongitude, seenAt: engineers.lastSeenAt })
+    .select({ id: engineers.id, name: engineers.engineerName, designation: engineers.designation, isLead: callEngineers.isLead, onTheWayAt: callEngineers.onTheWayAt, reachedAt: callEngineers.reachedAt, lat: engineers.lastLatitude, lng: engineers.lastLongitude, seenAt: engineers.lastSeenAt, accuracyM: engineers.lastAccuracyM })
     .from(callEngineers)
     .innerJoin(engineers, eq(engineers.id, callEngineers.engineerId))
     .where(eq(callEngineers.callId, c.id))
@@ -463,18 +425,29 @@ export async function publicTrack(deps: MapsDeps, token: string) {
   else if (anyReached) stage = 'Reached';
   else if (moving) stage = 'On the way';
 
-  let live: { lat: number; lng: number; updatedAt: Date; km: number | null; etaMinutes: number | null } | null = null;
-  if (stage === 'On the way' && moving?.lat != null && moving.lng != null && moving.seenAt && Date.now() - moving.seenAt.getTime() <= TRACK_LIVE_MINUTES * 60_000) {
+  // Position: shown only while on the way; "live" only if fresh; ETA only from a real road route (never invented)
+  let live: { lat: number; lng: number; updatedAt: Date; accuracyM: number | null; stale: boolean; km: number | null; kmMethod: 'road' | 'straight' | null; etaMinutes: number | null; etaNote: string } | null = null;
+  if (stage === 'On the way' && moving?.lat != null && moving.lng != null && moving.seenAt && Date.now() - moving.seenAt.getTime() <= Math.max(gs.staleMinutes, TRACK_LIVE_MINUTES) * 6 * 60_000) {
+    const stale = Date.now() - moving.seenAt.getTime() > gs.staleMinutes * 60_000;
     let km: number | null = null;
+    let kmMethod: 'road' | 'straight' | null = null;
     let eta: number | null = null;
+    let etaNote = '';
     if (sitePoint) {
       const pos = { lat: moving.lat, lng: moving.lng };
       // Rounded position: the cache serves repeat refreshes while the engineer waits at a signal
       const d = await roadDistance(db, deps.config.maps, { lat: Math.round(pos.lat * 1000) / 1000, lng: Math.round(pos.lng * 1000) / 1000 }, sitePoint, deps.routingFetch).catch(() => null);
-      km = d ? d.km : Math.round((metresBetween(pos, sitePoint) / 1000) * deps.config.maps.roadFactor * 10) / 10;
-      eta = d ? Math.max(1, d.minutes) : Math.max(1, Math.round((km / AVG_KMH) * 60));
-    }
-    live = { lat: moving.lat, lng: moving.lng, updatedAt: moving.seenAt, km, etaMinutes: eta };
+      if (d && d.method === 'road') {
+        km = d.km;
+        kmMethod = 'road';
+        eta = stale ? null : Math.max(1, d.minutes);
+      } else {
+        km = Math.round((metresBetween(pos, sitePoint) / 1000) * 10) / 10;
+        kmMethod = 'straight';
+      }
+      if (eta === null) etaNote = stale ? 'Waiting for a fresh position from the engineer’s phone.' : 'Estimated arrival currently unavailable.';
+    } else etaNote = 'The site location is not set, so the distance is unknown.';
+    live = { lat: moving.lat, lng: moving.lng, updatedAt: moving.seenAt, accuracyM: moving.accuracyM ?? null, stale, km: gs.showDistance ? km : null, kmMethod: gs.showDistance ? kmMethod : null, etaMinutes: gs.showEta ? eta : null, etaNote: gs.showEta ? etaNote : '' };
   }
 
   return {
@@ -484,13 +457,14 @@ export async function publicTrack(deps: MapsDeps, token: string) {
     scheduledDate: c.scheduledDate,
     slot: c.slotStart ? `${c.slotStart}–${c.slotEnd}` : null,
     stage,
-    engineer: lead ? { name: lead.name, designation: lead.designation, helpers: team.length - 1 } : null,
+    engineer: lead ? { name: gs.showEngineerName ? lead.name : 'Dreamzcraft engineer', designation: gs.showEngineerName ? lead.designation : '', helpers: team.length - 1 } : null,
     onTheWayAt: moving?.onTheWayAt ?? team.find((t) => t.onTheWayAt)?.onTheWayAt ?? null,
     reachedAt: team.find((t) => t.reachedAt)?.reachedAt ?? null,
     startedAt: c.startedAt,
     completedAt: c.completedAt,
     live,
-    officePhone: settings.officePhone,
+    officePhone: gs.showOfficePhone ? settings.officePhone : '',
+    expiresAt,
   };
 }
 

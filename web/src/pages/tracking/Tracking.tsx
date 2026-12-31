@@ -7,7 +7,7 @@ import { PageActions } from '../../components/PageNav';
 import { ago, MapView, type MapLine, type MapMarker } from '../../components/maps';
 
 type Summary = { devices: number; online: number; pending: number; active: number; arrived: number; stale: number; today: number; km_today: number; settings: Settings };
-type Settings = { enabled: boolean; onlyDuringVisit: boolean; maxAccuracyM: number; maxSpeedKmh: number; minMoveM: number; staleMinutes: number; abandonHours: number; arrivalDetection: boolean; requireDevice: boolean };
+type Settings = { enabled: boolean; onlyDuringVisit: boolean; maxAccuracyM: number; maxSpeedKmh: number; minMoveM: number; staleMinutes: number; abandonHours: number; arrivalDetection: boolean; requireDevice: boolean; linkExpiryHours: number; showEngineerName: boolean; showDistance: boolean; showEta: boolean; showOfficePhone: boolean };
 type Device = {
   id: number; engineerId: number; engineerName: string; employeeId: string | null; deviceName: string; identifierHint: string; platform: string; model: string; mobile: string; status: string; remarks: string;
   registeredAt: string; registeredByName: string | null; verifiedAt: string | null; lastOnlineAt: string | null; lastPositionAt: string | null; lastAccuracyM: number | null; lastBatteryPct: number | null; lastCharging: boolean | null; messagesToday: number; connection: string;
@@ -567,6 +567,20 @@ export function TrackingSettings() {
         </div>
       </section>
       <section className="card">
+        <h2 className="section-title">Customer tracking link</h2>
+        <div className="ua-grid">
+          {chk('showEngineerName', 'Show the engineer’s name')}
+          {chk('showDistance', 'Show distance remaining')}
+          {chk('showEta', 'Show estimated arrival (only from a real road route)')}
+          {chk('showOfficePhone', 'Show “Call Dreamzcraft” button')}
+        </div>
+        <div className="field-row">
+          {numF('linkExpiryHours', 'Link stops after the visit ends', 'hours')}
+          <div className="field" />
+        </div>
+        <p className="hint">The customer never sees the engineer’s phone number, other engineers or other customers. Links can be withdrawn from the call or from Tracking Links.</p>
+      </section>
+      <section className="card">
         <h2 className="section-title">GPS validation</h2>
         <div className="field-row">
           {numF('maxAccuracyM', 'Ignore points less accurate than', 'm')}
@@ -588,6 +602,123 @@ export function TrackingSettings() {
           </div>
         )}
       </section>
+    </>
+  );
+}
+
+// ---- Customer tracking links -----------------------------------------------------------------------------------------
+
+type LinkRow = { id: number; callId: number; callNo: string; customerName: string; siteName: string; state: string; createdAt: string; createdByName: string | null; sharedAt: string | null; sharedVia: string; accessCount: number; lastAccessAt: string | null; expiresAt: string; revokedAt: string | null; revokeReason: string };
+export function TrackingLinks() {
+  const [rows, setRows] = useState<LinkRow[] | null>(null);
+  const [q, setQ] = useState('');
+  const [state, setState] = useState('');
+  const [log, setLog] = useState<{ row: LinkRow; items: { at: string; result: string; device: string; visitor: string }[] } | null>(null);
+  const load = useCallback(() => void api<LinkRow[]>('GET', `/live/gps/links?q=${encodeURIComponent(q)}&state=${state}`).then(setRows).catch(() => setRows([])), [q, state]);
+  useEffect(load, [load]);
+  const revoke = async (r: LinkRow) => {
+    if (!window.confirm(`Withdraw the tracking link for ${r.callNo}? The customer can no longer open it.`)) return;
+    await api('POST', `/calls/${r.callId}/track-link/revoke`, { reason: 'Withdrawn from Tracking Links' }).catch(() => undefined);
+    load();
+  };
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Customer Tracking Links</h1>
+          <p className="muted">Links sent to customers. Tokens are stored hashed; each link opens only its own visit.</p>
+        </div>
+      </div>
+      <div className="filters">
+        <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Call no. or customer" aria-label="Search" />
+        <select value={state} onChange={(e) => setState(e.target.value)} aria-label="State">
+          <option value="">All</option>
+          <option>Active</option>
+          <option>Expired</option>
+          <option>Revoked</option>
+        </select>
+      </div>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Call · customer</th>
+              <th>Status</th>
+              <th>Created</th>
+              <th>Shared</th>
+              <th>Opened</th>
+              <th>Stops</th>
+              <th aria-label="Actions" />
+            </tr>
+          </thead>
+          <tbody>
+            {rows?.length === 0 && (
+              <tr>
+                <td colSpan={7} className="empty">
+                  No links yet. They are made from a call (“Customer tracking link”).
+                </td>
+              </tr>
+            )}
+            {rows?.map((r) => (
+              <tr key={r.id} className={r.state === 'Active' ? '' : 'row-muted'}>
+                <td className="small">
+                  <Link to={`/calls/${r.callId}#tracking`}>{r.callNo}</Link>
+                  <div className="sub">
+                    {r.customerName} · {r.siteName}
+                  </div>
+                </td>
+                <td>
+                  <span className={`badge ${r.state === 'Active' ? '' : r.state === 'Revoked' ? 'badge-red' : 'badge-grey'}`}>{r.state}</span>
+                  {r.revokeReason && <div className="sub">{r.revokeReason}</div>}
+                </td>
+                <td className="small nowrap">
+                  {formatDateTime(r.createdAt)}
+                  {r.createdByName && <div className="sub">{r.createdByName}</div>}
+                </td>
+                <td className="small">{r.sharedAt ? `${r.sharedVia} · ${ago(r.sharedAt)}` : '—'}</td>
+                <td className="small">{r.accessCount ? `${r.accessCount}× · last ${ago(r.lastAccessAt)}` : 'not opened'}</td>
+                <td className="small nowrap">{formatDateTime(r.expiresAt)}</td>
+                <td>
+                  <div className="row-actions">
+                    <button type="button" className="link-btn" onClick={() => void api<{ at: string; result: string; device: string; visitor: string }[]>('GET', `/live/gps/links/${r.id}/access`).then((items) => setLog({ row: r, items }))}>
+                      Access log
+                    </button>
+                    {r.state === 'Active' && (
+                      <button type="button" className="link-btn danger" onClick={() => void revoke(r)}>
+                        Withdraw
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {log && (
+        <div className="el-drawer-back" onClick={() => setLog(null)}>
+          <aside className="el-drawer" role="dialog" aria-modal="true" aria-label="Access log" onClick={(e) => e.stopPropagation()}>
+            <div className="el-drawer-head">
+              <div>
+                <div className="small muted">Who opened the link</div>
+                <h2>{log.row.callNo}</h2>
+              </div>
+              <button type="button" className="err-x" aria-label="Close" onClick={() => setLog(null)}>
+                ×
+              </button>
+            </div>
+            {log.items.length === 0 && <p className="muted">Not opened yet.</p>}
+            <ul className="ea-hist">
+              {log.items.map((x, n) => (
+                <li key={n}>
+                  {formatDateTime(x.at)} · <b>{x.result}</b> · {x.device} <span className="sub mono">visitor {x.visitor.slice(0, 6)}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="hint">Visitors are recorded as an anonymous code (no IP address is stored); repeat views within 10 minutes count once.</p>
+          </aside>
+        </div>
+      )}
     </>
   );
 }

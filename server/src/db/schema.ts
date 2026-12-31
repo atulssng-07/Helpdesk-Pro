@@ -2905,3 +2905,46 @@ export const trackingSessions = pgTable(
     check('tracking_sessions_status_check', inList(t.status, TRACKING_SESSION_STATUSES)),
   ],
 );
+
+/**
+ * Customer tracking links (/t/{token}). The token is looked up by its SHA-256; an AES-GCM copy lets the office
+ * copy the same link again. One active link per call; revoked links stay for the record.
+ */
+export const trackingLinks = pgTable(
+  'tracking_links',
+  {
+    id: serial('id').primaryKey(),
+    callId: bigint('call_id', { mode: 'number' }).notNull().references(() => serviceCalls.id, { onDelete: 'cascade' }),
+    tokenHash: varchar('token_hash', { length: 64 }).notNull(),
+    tokenEnc: text('token_enc'),
+    status: varchar('status', { length: 10 }).notNull().default('Active'), // Active | Revoked (expiry is computed)
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    revokedBy: integer('revoked_by').references(() => users.id, { onDelete: 'set null' }),
+    revokeReason: varchar('revoke_reason', { length: 200 }).notNull().default(''),
+    sharedAt: timestamp('shared_at', { withTimezone: true }), // WhatsApp / copy pressed
+    sharedVia: varchar('shared_via', { length: 20 }).notNull().default(''),
+    accessCount: integer('access_count').notNull().default(0),
+    lastAccessAt: timestamp('last_access_at', { withTimezone: true }),
+  },
+  (t) => [
+    uniqueIndex('tracking_links_hash_uq').on(t.tokenHash),
+    uniqueIndex('tracking_links_one_active_uq').on(t.callId).where(sql`${t.status} = 'Active'`),
+    index('tracking_links_call_idx').on(t.callId),
+  ],
+);
+
+/** Customer page views (one row per link per visitor per 10 minutes; IP stored only as a hash). */
+export const trackingLinkAccess = pgTable(
+  'tracking_link_access',
+  {
+    id: bigserial('id', { mode: 'number' }).primaryKey(),
+    linkId: integer('link_id').notNull().references(() => trackingLinks.id, { onDelete: 'cascade' }),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+    visitor: varchar('visitor', { length: 16 }).notNull().default(''),
+    result: varchar('result', { length: 12 }).notNull(), // Shown | Expired | Revoked
+    device: varchar('device', { length: 40 }).notNull().default(''),
+  },
+  (t) => [index('tracking_link_access_link_idx').on(t.linkId, t.at)],
+);

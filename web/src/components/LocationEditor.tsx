@@ -99,12 +99,13 @@ export function LocationEditor({
 }
 
 /** "Send a link" box: copy, or open WhatsApp with the message ready. */
-export function ShareBox({ title, link, note }: { title: string; link: { url: string; message: string; whatsappUrl: string; contactName: string | null; contactMobile: string | null; expiresAt?: string }; note?: string }) {
+export function ShareBox({ title, link, note, onShared }: { title: string; link: { url: string; message: string; whatsappUrl: string; contactName: string | null; contactMobile: string | null; expiresAt?: string }; note?: string; onShared?: (via: 'WhatsApp' | 'Copy') => void }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(link.message);
       setCopied(true);
+      onShared?.('Copy');
       setTimeout(() => setCopied(false), 2000);
     } catch {
       window.prompt('Copy this message:', link.message);
@@ -115,7 +116,7 @@ export function ShareBox({ title, link, note }: { title: string; link: { url: st
       <strong>{title}</strong>
       <code className="share-url">{link.url}</code>
       <div className="share-actions">
-        <a className="btn btn-small" href={link.whatsappUrl} target="_blank" rel="noreferrer">
+        <a className="btn btn-small" href={link.whatsappUrl} target="_blank" rel="noreferrer" onClick={() => onShared?.('WhatsApp')}>
           WhatsApp{link.contactName ? ` ${link.contactName}` : ''}
         </a>
         <button type="button" className="btn btn-secondary btn-small" onClick={() => void copy()}>

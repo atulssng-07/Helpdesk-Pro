@@ -6,7 +6,8 @@
 import request from 'supertest';
 import { eq, sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { engineerLocations, engineers, notifications, trackingSessions } from '../src/db/schema.js';
+import { engineerLocations, engineers, notifications, serviceCalls, trackingLinkAccess, trackingLinks, trackingSessions } from '../src/db/schema.js';
+import { migrateLegacyTokens } from '../src/gps/links.service.js';
 import { cleanupSessions, judge, parseTraccar, GPS_DEFAULTS } from '../src/gps/gps.service.js';
 import { db, loggedIn, makeContact, makeCustomer, makeUser, testApp, ZONE } from './helpers.js';
 
@@ -14,8 +15,8 @@ const TODAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).for
 const OFFICE = { lat: 30.3345, lng: 78.0107 };
 const SITE = { lat: 29.8649, lng: 77.8966 };
 
-async function setup() {
-  const t = testApp();
+async function setup(env: Record<string, string> = {}) {
+  const t = testApp({ PUBLIC_URL: 'https://helpdesk.dreamzcraft.test', ...env });
   const { app } = t;
   await makeUser('nitin', 'test-pass-123', true, 'Admin');
   const admin = await loggedIn(app, 'nitin');
@@ -188,6 +189,74 @@ describe('Live Engineer Tracking', () => {
     expect(w).toMatchObject({ needsConfirm: true });
     await send(reg.identifier, [{ ...OFFICE, at: new Date() }]).expect(200);
     await rahulApp.post(`/api/calls/${c.id}/trip`, { action: 'start' }).expect(200);
+  });
+});
+
+describe('Customer tracking links', () => {
+  it('hashed + encrypted, same link on copy, revoke / new link, access log, privacy settings, honest ETA', async () => {
+    const { app, admin, coord, rahulApp, newCall } = await setup();
+    const c = await newCall();
+    const a = (await coord.get(`/api/calls/${c.id}/track-link`).expect(200)).body;
+    const token = a.url.split('/t/')[1];
+    expect(a.message).toContain(`Work Order`) ; // booked text until the trip starts
+    // Same link when copied again; the database holds no plain token
+    expect((await coord.get(`/api/calls/${c.id}/track-link`).expect(200)).body.url).toBe(a.url);
+    const [row] = await db.select().from(trackingLinks);
+    expect(row!.tokenHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(row)).not.toContain(token);
+    expect((await db.select({ t: serviceCalls.trackToken }).from(serviceCalls).where(eq(serviceCalls.id, c.id)))[0]!.t).toBeNull();
+
+    const pub = request(app);
+    await pub.get(`/api/public/track/${token}`).set('User-Agent', 'Mozilla/5.0 (Linux; Android 14)').expect(200);
+    await pub.get(`/api/public/track/${token}`).set('User-Agent', 'Mozilla/5.0 (Linux; Android 14)').expect(200);
+    const list = (await coord.get('/api/live/gps/links').expect(200)).body;
+    expect(list[0]).toMatchObject({ callNo: c.callNo, state: 'Active', accessCount: 2 });
+    expect(JSON.stringify(list)).not.toContain(token);
+    const log = (await coord.get(`/api/live/gps/links/${list[0].id}/access`).expect(200)).body;
+    expect(log).toHaveLength(1); // same visitor within 10 minutes = one row
+    expect(log[0]).toMatchObject({ result: 'Shown', device: 'Android' });
+
+    // On the way: WhatsApp text from the template; position with ETA from the road route
+    await rahulApp.post(`/api/calls/${c.id}/trip`, { action: 'start', latitude: OFFICE.lat, longitude: OFFICE.lng, accuracyM: 10 }).expect(200);
+    const w = (await coord.get(`/api/calls/${c.id}/track-link`).expect(200)).body;
+    expect(w.message).toMatch(/^Dear .*\n\nOur engineer Rahul Negi has started travelling for your service visit\./);
+    expect(w.message).toContain(`Work Order: ${c.callNo}`);
+    let t = (await pub.get(`/api/public/track/${token}`).expect(200)).body;
+    expect(t.live).toMatchObject({ stale: false, kmMethod: 'road' });
+    expect(t.live.etaMinutes).toBeGreaterThan(0);
+    // Stale position: shown as stale, no ETA
+    await db.update(engineers).set({ lastSeenAt: new Date(Date.now() - 20 * 60_000) });
+    t = (await pub.get(`/api/public/track/${token}`).expect(200)).body;
+    expect(t.live).toMatchObject({ stale: true, etaMinutes: null, etaNote: expect.stringMatching(/fresh position/) });
+    // Privacy settings: hide name, distance and ETA
+    await admin.put('/api/live/gps/settings', { showEngineerName: false, showDistance: false, showEta: false }).expect(200);
+    t = (await pub.get(`/api/public/track/${token}`).expect(200)).body;
+    expect(t.engineer.name).toBe('Dreamzcraft engineer');
+    expect(t.live).toMatchObject({ km: null, etaMinutes: null });
+
+    // Revoke: the link stops with a clear reason; a new copy makes a new link
+    await coord.post(`/api/calls/${c.id}/track-link/revoke`, { reason: 'Sent to wrong number' }).expect(200);
+    expect((await pub.get(`/api/public/track/${token}`).expect(410)).body).toMatchObject({ reason: 'revoked' });
+    const b = (await coord.get(`/api/calls/${c.id}/track-link`).expect(200)).body;
+    expect(b.url).not.toBe(a.url);
+    await pub.get(`/api/public/track/${b.url.split('/t/')[1]}`).expect(200);
+    expect((await db.select().from(trackingLinkAccess)).some((x) => x.result === 'Revoked')).toBe(true);
+    await pub.get('/api/public/track/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').expect(404);
+  });
+
+  it('ETA unavailable when the road route fails; old plain tokens move to hashed links', async () => {
+    const { app, coord, rahulApp, newCall } = await setup({ ROUTING_URL: 'http://127.0.0.1:9' });
+    const c = await newCall();
+    const token = (await coord.get(`/api/calls/${c.id}/track-link`).expect(200)).body.url.split('/t/')[1];
+    await rahulApp.post(`/api/calls/${c.id}/trip`, { action: 'start', latitude: OFFICE.lat, longitude: OFFICE.lng, accuracyM: 10 }).expect(200);
+    const t = (await request(app).get(`/api/public/track/${token}`).expect(200)).body;
+    if (t.live.kmMethod !== 'road') expect(t.live).toMatchObject({ etaMinutes: null, kmMethod: 'straight', etaNote: 'Estimated arrival currently unavailable.' });
+
+    const d = await newCall();
+    await db.update(serviceCalls).set({ trackToken: 'legacyTokenLegacyToken1234567890' }).where(eq(serviceCalls.id, d.id));
+    expect(await migrateLegacyTokens(db)).toBe(1);
+    await request(app).get('/api/public/track/legacyTokenLegacyToken1234567890').expect(200);
+    expect((await db.select({ t: serviceCalls.trackToken }).from(serviceCalls).where(eq(serviceCalls.id, d.id)))[0]!.t).toBeNull();
   });
 });
 

@@ -769,7 +769,7 @@ export const shortDay = (iso: string) => new Date(`${iso}T00:00:00Z`).toLocaleDa
 // ---- Maps, tracking, travel allowance ------------------------------------------
 
 export type LatLngT = { lat: number; lng: number };
-export type ShareLink = { url: string; message: string; whatsappUrl: string; contactName: string | null; contactMobile: string | null; expiresAt?: string };
+export type ShareLink = { url: string; message: string; whatsappUrl: string; contactName: string | null; contactMobile: string | null; expiresAt?: string; whatsappNumberValid?: boolean };
 
 export type JobMap = {
   engineerId: number;
@@ -849,6 +849,7 @@ export type PublicTrack = {
   reachedAt: string | null;
   startedAt: string | null;
   completedAt: string | null;
-  live: { lat: number; lng: number; updatedAt: string; km: number | null; etaMinutes: number | null } | null;
+  live: { lat: number; lng: number; updatedAt: string; accuracyM: number | null; stale: boolean; km: number | null; kmMethod: 'road' | 'straight' | null; etaMinutes: number | null; etaNote: string } | null;
   officePhone: string;
+  expiresAt?: string;
 };

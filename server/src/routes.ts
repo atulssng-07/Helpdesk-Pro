@@ -22,7 +22,8 @@ import { addComment, assign, assignableUsers, deleteComment, editComment, isReco
 import type { RoutingFetch } from './maps/routing.js';
 import { parseLocationText, resolveMapLink, SHORT_MAP_LINK } from './maps/geo.js';
 import { createLocationRequest, publicLocationRequest, saveLocationFromDevice, submitPublicLocation } from './maps/site-location.service.js';
-import { apiKeyMatches, ingestPushedLocations, jobMap, liveBoard, publicTrack, recordMyLocations, resetTrackToken, routeBetween, trackShare, trail, tripAction } from './maps/tracking.service.js';
+import { apiKeyMatches, ingestPushedLocations, jobMap, liveBoard, publicTrack, recordMyLocations, routeBetween, trail, tripAction } from './maps/tracking.service.js';
+import * as links from './gps/links.service.js';
 import { adjustClaim, claimsCsv, claimsForCompletedCall, decideClaims, getTravelSettings, listClaims, recalculateClaim, saveTravelSettings } from './maps/travel.service.js';
 import { fieldReadable, loadAccess } from './auth/permissions.js';
 import { can, canOnTicket, level, refuse, type Action, type Doctype } from './auth/permissions.js';
@@ -293,7 +294,7 @@ export function apiRoutes(
   });
   api.get('/public/track/:token', publicLimit, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(await publicTrack(mapsDeps, String(req.params.token)));
+    res.json(await publicTrack(mapsDeps, String(req.params.token), { ip: req.ip ?? '', ua: req.get('user-agent') ?? '' }));
   });
 
   // --- Traccar Client on engineers' phones (device identifier = secret; no cookie) ---------
@@ -2559,14 +2560,29 @@ export function apiRoutes(
   api.get('/calls/:callId/track-link', async (req, res) => {
     const c = await getCall(db, callIdOf(req));
     if (!(await canOnCall(db, ctx(req), c, 'read'))) throw new HttpError(404, 'Service call not found.');
-    res.json(await trackShare(db, c.id, baseUrl()));
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await links.shareInfo(db, c.id, baseUrl(), req.user!.id));
   });
   api.post('/calls/:callId/track-link/reset', async (req, res) => {
     const c = await getCall(db, callIdOf(req));
     if (!(await canOnCall(db, ctx(req), c, 'write'))) refuse(req.access!, 'Service Call', 'write');
-    await resetTrackToken(db, c.id);
-    res.json(await trackShare(db, c.id, baseUrl()));
+    const url = baseUrl();
+    await links.resetLink(db, c.id, req.user!.id);
+    res.json(await links.shareInfo(db, c.id, url, req.user!.id));
   });
+  api.post('/calls/:callId/track-link/revoke', async (req, res) => {
+    const c = await getCall(db, callIdOf(req));
+    if (!(await canOnCall(db, ctx(req), c, 'write'))) refuse(req.access!, 'Service Call', 'write');
+    res.json({ revoked: await links.revokeLink(db, c.id, req.user!.id, String((req.body as { reason?: unknown } | undefined)?.reason ?? 'Revoked by the office')) });
+  });
+  api.post('/calls/:callId/track-link/shared', async (req, res) => {
+    const c = await getCall(db, callIdOf(req));
+    if (!(await canOnCall(db, ctx(req), c, 'read'))) throw new HttpError(404, 'Service call not found.');
+    await links.markShared(db, c.id, String((req.body as { via?: unknown } | undefined)?.via ?? 'WhatsApp'));
+    res.json({ ok: true });
+  });
+  api.get('/live/gps/links', async (req, res) => res.json(await links.listLinks(db, req.query as Record<string, unknown>)));
+  api.get('/live/gps/links/:linkId/access', async (req, res) => res.json(await links.linkAccess(db, id(req, 'linkId', 'Link'))));
   api.post('/my/locations', rateLimit(240, 60 * 60_000, (req) => `u${req.user!.id}`), async (req, res) => {
     res.json(await recordMyLocations(db, req.body, { userId: req.user!.id }));
   });

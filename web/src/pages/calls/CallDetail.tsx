@@ -445,7 +445,7 @@ function Tracking({ c }: { c: Call }) {
   };
   const tt = (iso?: string | null) => (iso ? new Date(iso).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '');
   return (
-    <div className="card tracking-card">
+    <div className="card tracking-card" id="tracking">
       <div className="section-head">
         <h2 className="section-title">Location &amp; tracking</h2>
       </div>
@@ -491,7 +491,17 @@ function Tracking({ c }: { c: Call }) {
       )}
       {share && (
         <>
-          <ShareBox title="Send this to the customer" link={share} note="The customer sees the visit status, and the engineer on the map only while on the way. The link stops 24 hours after the visit ends." />
+          <ShareBox
+            title="Send this to the customer"
+            link={share}
+            onShared={(via) => void api('POST', `/calls/${c.id}/track-link/shared`, { via }).catch(() => undefined)}
+            note="The customer sees the visit status, and the engineer on the map only while on the way (no app or login needed). The link stops a set time after the visit ends; you can withdraw it any time."
+          />
+          {c.can.write && (
+            <button type="button" className="link-btn small danger" onClick={() => window.confirm('Withdraw this link? The customer can no longer open it.') && void api('POST', `/calls/${c.id}/track-link/revoke`, { reason: 'Withdrawn by the office' }).then(() => (setShare(null), setErr('Link withdrawn. Press “Customer tracking link” to make a new one.')))}>
+              Withdraw link
+            </button>
+          )}{' '}
           {c.can.write && (
             <button type="button" className="link-btn small" onClick={() => window.confirm('Make a new link? The old link stops working.') && void getLink(true)}>
               Make a new link (old one stops)

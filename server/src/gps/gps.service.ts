@@ -36,10 +36,18 @@ export type GpsSettings = {
   abandonHours: number; // active session without GPS this long → Abandoned
   arrivalDetection: boolean; // notify when GPS enters the site geo-fence (engineer still confirms Reached)
   requireDevice: boolean; // Start Visit only with a registered, verified device
+  // Customer tracking link
+  linkExpiryHours: number; // link stops this long after the visit is completed / cancelled
+  showEngineerName: boolean;
+  showDistance: boolean;
+  showEta: boolean;
+  showOfficePhone: boolean;
 };
-export const GPS_DEFAULTS: GpsSettings = { enabled: true, onlyDuringVisit: true, maxAccuracyM: 100, maxSpeedKmh: 150, minMoveM: 15, staleMinutes: 10, abandonHours: 8, arrivalDetection: true, requireDevice: false };
+export const GPS_DEFAULTS: GpsSettings = { enabled: true, onlyDuringVisit: true, maxAccuracyM: 100, maxSpeedKmh: 150, minMoveM: 15, staleMinutes: 10, abandonHours: 8, arrivalDetection: true, requireDevice: false, linkExpiryHours: 24, showEngineerName: true, showDistance: true, showEta: true, showOfficePhone: true };
 const KEY = 'gps_tracking';
 let cache: { at: number; s: GpsSettings } | null = null;
+/** Tests: forget cached settings after the database is reset. */
+export const clearGpsSettingsCache = () => void (cache = null);
 
 export async function getGpsSettings(db: Db): Promise<GpsSettings> {
   if (cache && Date.now() - cache.at < 30_000) return cache.s;
@@ -56,6 +64,7 @@ export async function getGpsSettings(db: Db): Promise<GpsSettings> {
 const settingsSchema = z.object({
   enabled: z.boolean(), onlyDuringVisit: z.boolean(), maxAccuracyM: z.number().int().min(10).max(1000), maxSpeedKmh: z.number().int().min(40).max(400), minMoveM: z.number().int().min(0).max(200),
   staleMinutes: z.number().int().min(2).max(120), abandonHours: z.number().int().min(1).max(48), arrivalDetection: z.boolean(), requireDevice: z.boolean(),
+  linkExpiryHours: z.number().int().min(1).max(168), showEngineerName: z.boolean(), showDistance: z.boolean(), showEta: z.boolean(), showOfficePhone: z.boolean(),
 });
 export async function saveGpsSettings(db: Db, raw: unknown) {
   const p = settingsSchema.safeParse({ ...GPS_DEFAULTS, ...((raw ?? {}) as object) });

@@ -78,6 +78,7 @@ const NODES: RouteNode[] = [
   R('/tracking/sessions', 'Tracking Sessions', undefined, undefined, 'Live Location'),
   R('/tracking/sessions/:sessId', 'Tracking Session', '/tracking/sessions', undefined, 'Live Location'),
   R('/tracking/settings', 'Tracking Settings', undefined, undefined, 'Live Location'),
+  R('/tracking/links', 'Customer Tracking Links', undefined, undefined, 'Live Location'),
   R('/lystloc', 'Attendance', undefined, 'attendance', 'Live Location'),
   R('/lystloc/customers', 'Lystloc Customers', '/lystloc', 'attendance', 'Live Location'),
   R('/lystloc/staff', 'Lystloc Staff', '/lystloc', 'attendance', 'Live Location'),

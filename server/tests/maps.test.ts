@@ -269,7 +269,7 @@ describe('customer tracking link', () => {
 
     // A new link stops the old one
     const fresh = (await coord.post(`/api/calls/${c.id}/track-link/reset`).expect(200)).body.url.split('/t/')[1];
-    await pub.get(`/api/public/track/${token}`).expect(404);
+    expect((await pub.get(`/api/public/track/${token}`).expect(410)).body.reason).toBe('revoked');
     await db.update(serviceCalls).set({ approvalStatus: 'Approved' }).where(eq(serviceCalls.id, c.id)); // charges are tested in calls.test
     await coord.post(`/api/calls/${c.id}/status`, { status: 'In Progress' }).expect(200);
     await coord.post(`/api/calls/${c.id}/status`, { status: 'Completed', workDone: 'All cameras checked', actualCharge: 0 }).expect(200);

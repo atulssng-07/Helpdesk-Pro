@@ -62,7 +62,6 @@ import { HttpError, invalid, notFound } from '../lib/errors.js';
 import { loadCalendar } from '../sla/sla.service.js';
 import { coverageFor, slaStatusOf } from '../tickets/tickets.service.js';
 import { slaPolicyRules, visitVerifications } from '../db/schema.js';
-import { newTrackToken } from '../maps/tracking.service.js';
 import { notify } from '../notifications/notifications.service.js';
 import { isOption, optionChecker } from '../options/options.service.js';
 
@@ -589,7 +588,6 @@ export async function createCall(db: Db, raw: unknown, ctx: CallCtx) {
       .insert(serviceCalls)
       .values({
         callNo: await nextCallNo(tx, ctx.today),
-        trackToken: newTrackToken(), // customer's live-tracking link, made with the call
         ticketId: ticket?.id ?? null,
         parentCallId,
         callType: i.callType,

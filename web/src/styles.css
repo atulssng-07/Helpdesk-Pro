@@ -2734,3 +2734,5 @@ td.empty { text-align: left; color: var(--muted); }
 .gps-line.ok { background: var(--teal-light); }
 .gps-line.warn { background: #fff7e6; color: #8a5a00; }
 @media (max-width: 1000px) { .trk-detail { grid-template-columns: 1fr; } }
+.eta-stale { background: #fff7e6 !important; }
+.link-btn.danger { color: var(--red); }

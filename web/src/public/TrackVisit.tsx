@@ -18,7 +18,11 @@ export function TrackVisit() {
     const load = () =>
       api<PublicTrack>('GET', `/public/track/${token}`)
         .then((r) => !stop && (setT(r), setError('')))
-        .catch((err) => !stop && setError(err instanceof ApiError ? (err.status === 404 ? 'This tracking link is not valid.' : err.message) : 'No internet. Retrying…'));
+        .catch((err) => {
+          if (stop) return;
+          if (err instanceof ApiError && (err.status === 404 || err.status === 410)) setT(null);
+          setError(err instanceof ApiError ? (err.status === 404 ? 'This tracking link is not valid.' : err.message) : 'No internet. Retrying…');
+        });
     void load();
     const id = setInterval(load, 20_000);
     return () => {
@@ -32,7 +36,7 @@ export function TrackVisit() {
   const stepIndex = t.stage === 'Booked' ? -1 : t.stage === 'Rescheduling' ? 3 : STEPS.indexOf(t.stage as (typeof STEPS)[number]);
   const markers: MapMarker[] = [];
   if (t.site?.point) markers.push({ id: 'site', point: t.site.point, kind: 'site', title: t.site.name });
-  if (t.live) markers.push({ id: 'eng', point: t.live, kind: 'moving', label: t.engineer?.name.split(' ')[0] ?? 'Engineer' });
+  if (t.live) markers.push({ id: 'eng', point: t.live, kind: t.live.stale ? 'stale' : 'moving', label: t.engineer?.name.split(' ')[0] ?? 'Engineer', accuracyM: t.live.accuracyM });
 
   return (
     <div className="public-card">
@@ -45,10 +49,18 @@ export function TrackVisit() {
       </p>
 
       {t.live && (
-        <div className="eta">
-          {t.live.etaMinutes !== null && <strong>About {t.live.etaMinutes < 60 ? `${t.live.etaMinutes} min` : `${Math.floor(t.live.etaMinutes / 60)} h ${t.live.etaMinutes % 60} min`} away</strong>}
-          {t.live.km !== null && <span> · {t.live.km} km by road</span>}
-          <div className="muted small">Position updated {ago(t.live.updatedAt)}</div>
+        <div className={`eta${t.live.stale ? ' eta-stale' : ''}`}>
+          {t.live.etaMinutes !== null ? (
+            <strong>About {t.live.etaMinutes < 60 ? `${t.live.etaMinutes} min` : `${Math.floor(t.live.etaMinutes / 60)} h ${t.live.etaMinutes % 60} min`} away</strong>
+          ) : (
+            t.live.etaNote && <strong>{t.live.etaNote}</strong>
+          )}
+          {t.live.km !== null && <span> · {t.live.kmMethod === 'road' ? `${t.live.km} km by road` : `about ${t.live.km} km away (straight line)`}</span>}
+          <div className="muted small">
+            {t.live.stale ? '⚠ Not live — last position ' : 'Live · position updated '}
+            {ago(t.live.updatedAt)}
+            {t.live.accuracyM != null ? ` · accuracy ± ${t.live.accuracyM} m` : ''}
+          </div>
         </div>
       )}
       {t.stage === 'Rescheduling' && <p>Part of the work is done. Our office will confirm the next visit date with you.</p>}
