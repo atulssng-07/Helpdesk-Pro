@@ -1,6 +1,14 @@
-# Guarded Interactive Provisioning for Director Command Centre Isolated Dev & Test DBs
+# Guarded Interactive Provisioning & Hardened Isolation Verification
+# for Director Command Centre Isolated Dev & Test DBs.
 # Windows PowerShell 5.1 compatible, ASCII-only.
-# NEVER modifies helpdesk_pro_senior, existing worktree DBs, or Docker volumes.
+#
+# Safety guarantees:
+#  - Strictly targets helpdesk_director_dev and helpdesk_director_test only.
+#  - NEVER modifies pg_hba.conf automatically (use scripts/apply-director-hba.ps1).
+#  - NEVER modifies helpdesk_pro_senior, existing worktree DBs, or PUBLIC grants on prod.
+#  - NEVER resets existing role passwords automatically.
+#  - Fails closed (non-zero exit code) if ANY identity, attribute, membership,
+#    ownership, or cross-database isolation check fails.
 param(
   [string]$DbHost = '127.0.0.1',
   [int]$DbPort = 5432,
@@ -36,17 +44,168 @@ function Read-PlainPassword {
   }
 }
 
+function ConvertFrom-PgBool {
+  param([string]$Value, [string]$FieldName)
+  $v = $Value.Trim().ToLowerInvariant()
+  if ($v -eq 't' -or $v -eq 'true') { return $true }
+  if ($v -eq 'f' -or $v -eq 'false') { return $false }
+  throw "FAIL: Unexpected PostgreSQL boolean value '$Value' for attribute '$FieldName'."
+}
+
+function Assert-RoleAttributes {
+  param(
+    [string]$RoleName,
+    [string]$RoleRow
+  )
+  $parts = $RoleRow.Trim() -split '\|'
+  if ($parts.Count -ne 8) {
+    throw "FAIL: Malformed role attribute row '$RoleRow' for '$RoleName' (expected 8 pipe-delimited fields, got $($parts.Count))."
+  }
+  $actualName    = $parts[0].Trim()
+  $canLogin      = ConvertFrom-PgBool -Value $parts[1] -FieldName 'rolcanlogin'
+  $isSuper       = ConvertFrom-PgBool -Value $parts[2] -FieldName 'rolsuper'
+  $canCreateDb   = ConvertFrom-PgBool -Value $parts[3] -FieldName 'rolcreatedb'
+  $canCreateRole = ConvertFrom-PgBool -Value $parts[4] -FieldName 'rolcreaterole'
+  $canReplicate  = ConvertFrom-PgBool -Value $parts[5] -FieldName 'rolreplication'
+  $bypassRls     = ConvertFrom-PgBool -Value $parts[6] -FieldName 'rolbypassrls'
+  $canInherit    = ConvertFrom-PgBool -Value $parts[7] -FieldName 'rolinherit'
+
+  if ($actualName -ne $RoleName) {
+    throw "FAIL: Role name mismatch '$actualName' (expected '$RoleName')."
+  }
+  if (-not $canLogin) { throw "FAIL: Role '$RoleName' must have LOGIN enabled." }
+  if ($isSuper)       { throw "FAIL: Role '$RoleName' must have NOSUPERUSER." }
+  if ($canCreateDb)   { throw "FAIL: Role '$RoleName' must have NOCREATEDB." }
+  if ($canCreateRole) { throw "FAIL: Role '$RoleName' must have NOCREATEROLE." }
+  if ($canReplicate)  { throw "FAIL: Role '$RoleName' must have NOREPLICATION." }
+  if ($bypassRls)     { throw "FAIL: Role '$RoleName' must have NOBYPASSRLS." }
+  if ($canInherit)    { throw "FAIL: Role '$RoleName' must have NOINHERIT." }
+}
+
+function Assert-RoleRestrictedAndOwnsDb {
+  param(
+    [string]$RoleName,
+    [string]$DbName
+  )
+  $roleSql = @"
+select r.rolname || '|' || r.rolcanlogin || '|' || r.rolsuper || '|' || r.rolcreatedb || '|' ||
+       r.rolcreaterole || '|' || r.rolreplication || '|' || r.rolbypassrls || '|' || r.rolinherit
+from pg_roles r where r.rolname = '$RoleName';
+"@
+  $roleRow = (& psql -h $DbHost -p $DbPort -U $AdminUser -d postgres -v ON_ERROR_STOP=1 -P pager=off -t -A -c $roleSql).Trim()
+  if ($LASTEXITCODE -ne 0 -or -not $roleRow) {
+    throw "FAIL: Could not inspect role '$RoleName'."
+  }
+  Assert-RoleAttributes -RoleName $RoleName -RoleRow $roleRow
+  Write-Host "PASS: Role attributes restricted for '$RoleName' ($roleRow)."
+
+  $memberSql = "select count(*) from pg_auth_members m join pg_roles r on r.oid = m.member where r.rolname = '$RoleName';"
+  $memberCount = (& psql -h $DbHost -p $DbPort -U $AdminUser -d postgres -v ON_ERROR_STOP=1 -P pager=off -t -A -c $memberSql).Trim()
+  if ($LASTEXITCODE -ne 0 -or $memberCount -ne '0') {
+    throw "FAIL: Role '$RoleName' has unexpected role membership count '$memberCount' (expected 0)."
+  }
+  Write-Host "PASS: Role '$RoleName' has zero unexpected role memberships."
+
+  $ownerSql = "select pg_get_userbyid(datdba) from pg_database where datname = '$DbName';"
+  $owner = (& psql -h $DbHost -p $DbPort -U $AdminUser -d postgres -v ON_ERROR_STOP=1 -P pager=off -t -A -c $ownerSql).Trim()
+  if ($LASTEXITCODE -ne 0 -or $owner -ne $RoleName) {
+    throw "FAIL: Database '$DbName' owner is '$owner' (expected '$RoleName')."
+  }
+  Write-Host "PASS: Database '$DbName' is owned by '$RoleName'."
+}
+
+function Assert-CanConnect {
+  param(
+    [string]$RoleName,
+    [string]$Password,
+    [string]$TargetDb
+  )
+  $env:PGPASSWORD = $Password
+  $out = (& psql -h $DbHost -p $DbPort -U $RoleName -d $TargetDb -v ON_ERROR_STOP=1 -P pager=off -t -A -c "select current_database() || '|' || current_user;" 2>&1)
+  $code = $LASTEXITCODE
+  if ($code -ne 0) {
+    throw "FAIL: Role '$RoleName' could NOT connect to its own database '$TargetDb' (exit $code): $out"
+  }
+  $actual = ($out | Out-String).Trim()
+  if ($actual -ne "$TargetDb|$RoleName") {
+    throw "FAIL: Unexpected identity '$actual' on '$TargetDb' (expected '$TargetDb|$RoleName')."
+  }
+  Write-Host "PASS: '$RoleName' connected to own database '$TargetDb' ($actual)."
+}
+
+function Test-ExpectedHbaRejection {
+  param(
+    [int]$ExitCode,
+    [string]$OutputText,
+    [string]$RoleName,
+    [string]$ForbiddenDb
+  )
+  if ($ExitCode -eq 0) {
+    return @{ Ok = $false; Reason = "SECURITY CHECK FAILED: '$RoleName' unexpectedly connected to '$ForbiddenDb' (exit 0)." }
+  }
+  $text = if ($null -eq $OutputText) { '' } else { $OutputText.Trim() }
+  if (-not $text) {
+    return @{ Ok = $false; Reason = "FAIL: Empty error output when testing '$RoleName' -> '$ForbiddenDb' (exit $ExitCode)." }
+  }
+  if ($text -match '(?i)password authentication failed') {
+    return @{ Ok = $false; Reason = "FAIL: Password authentication failed instead of HBA rejection for '$RoleName' -> '$ForbiddenDb': $text" }
+  }
+  if ($text -match '(?i)could not connect to server|connection refused|timeout expired') {
+    return @{ Ok = $false; Reason = "FAIL: Connection error instead of HBA rejection for '$RoleName' -> '$ForbiddenDb': $text" }
+  }
+  $hasHba = $text -match '(?i)pg_hba\.conf rejects connection'
+  $escapedRole = [regex]::Escape($RoleName)
+  $escapedDb = [regex]::Escape($ForbiddenDb)
+  $hasUser = $text -match "(?i)user\s+`"$escapedRole`""
+  $hasDb = $text -match "(?i)database\s+`"$escapedDb`""
+  if ($hasHba -and $hasUser -and $hasDb) {
+    return @{ Ok = $true; Reason = "Expected pg_hba.conf rejection verified for user '$RoleName' on database '$ForbiddenDb' (exit $ExitCode)." }
+  }
+  return @{ Ok = $false; Reason = "FAIL: Unexpected error (not matching HBA rejection for user '$RoleName', database '$ForbiddenDb', exit $ExitCode): $text" }
+}
+
+function Assert-CannotConnect {
+  param(
+    [string]$RoleName,
+    [string]$Password,
+    [string]$ForbiddenDb
+  )
+  $psqlCmd = Get-Command psql -ErrorAction SilentlyContinue
+  if (-not $psqlCmd) {
+    throw "FAIL: 'psql' executable not found in PATH."
+  }
+  $prevEap = $ErrorActionPreference
+  $prevPass = $env:PGPASSWORD
+  $rawLines = @()
+  $exitCode = -1
+  try {
+    $ErrorActionPreference = 'Continue'
+    $env:PGPASSWORD = $Password
+    $rawLines = & $psqlCmd.Source -h $DbHost -p $DbPort -U $RoleName -d $ForbiddenDb -v ON_ERROR_STOP=1 -c "select 1;" 2>&1
+    $exitCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+    $env:PGPASSWORD = $prevPass
+  }
+  $outputText = ($rawLines | ForEach-Object { "$_" }) -join "`n"
+  $verdict = Test-ExpectedHbaRejection -ExitCode $exitCode -OutputText $outputText -RoleName $RoleName -ForbiddenDb $ForbiddenDb
+  if (-not $verdict.Ok) {
+    throw $verdict.Reason
+  }
+  Write-Host "PASS: $($verdict.Reason)"
+}
+
 $prevPgPass = $env:PGPASSWORD
 try {
-  Write-Host "=== Provision Isolated Director Command Centre Databases ==="
+  Write-Host "=== Provision & Verify Isolated Director Command Centre Databases ==="
   Write-Host "Dev DB/Role : $DevDb / $DevUser on ${DbHost}:${DbPort}"
   Write-Host "Test DB/Role: $TestDb / $TestUser on ${DbHost}:${DbPort}"
-  Write-Host "Protected DB: $ProdDb (will verify roles CANNOT connect)"
+  Write-Host "Protected DB: $ProdDb (STRICT denial required for BOTH roles)"
   Write-Host ""
 
   $adminPlain = Read-PlainPassword "Enter password for PostgreSQL admin role '$AdminUser'"
-  $devPlain = Read-PlainPassword "Enter NEW password for least-privilege dev role '$DevUser'"
-  $testPlain = Read-PlainPassword "Enter NEW password for least-privilege test role '$TestUser'"
+  $devPlain = Read-PlainPassword "Enter password for least-privilege dev role '$DevUser'"
+  $testPlain = Read-PlainPassword "Enter password for least-privilege test role '$TestUser'"
 
   $devEsc = $devPlain.Replace("'", "''")
   $testEsc = $testPlain.Replace("'", "''")
@@ -66,7 +225,7 @@ try {
       if ($LASTEXITCODE -ne 0) { throw "Failed to create $($pair.Label) role $($pair.User)." }
       Write-Host "Created least-privilege $($pair.Label) role: $($pair.User)"
     } else {
-      Write-Host "Role $($pair.User) already exists; leaving unchanged."
+      Write-Host "Role $($pair.User) already exists; leaving password and definition unchanged."
     }
 
     $dbExists = (& psql -h $DbHost -p $DbPort -U $AdminUser -d postgres -v ON_ERROR_STOP=1 -P pager=off -t -A -c "select count(*) from pg_database where datname = '$($pair.Db)';").Trim()
@@ -82,27 +241,33 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Failed to lock down database $($pair.Db)." }
   }
 
-  # Verify isolation: test role MUST NOT be able to connect to protected DB.
+  Write-Host ""
+  Write-Host "=== Running Fail-Closed Role, Ownership & Isolation Verification ==="
+  $env:PGPASSWORD = $adminPlain
+  Assert-RoleRestrictedAndOwnsDb -RoleName $DevUser -DbName $DevDb
+  Assert-RoleRestrictedAndOwnsDb -RoleName $TestUser -DbName $TestDb
+
   $prodExists = (& psql -h $DbHost -p $DbPort -U $AdminUser -d postgres -v ON_ERROR_STOP=1 -P pager=off -t -A -c "select count(*) from pg_database where datname = '$ProdDb';").Trim()
+
+  # Positive checks: each role can connect to its OWN DB.
+  Assert-CanConnect -RoleName $DevUser -Password $devPlain -TargetDb $DevDb
+  Assert-CanConnect -RoleName $TestUser -Password $testPlain -TargetDb $TestDb
+
+  # Cross-database isolation: dev <-> test must be DENIED.
+  Assert-CannotConnect -RoleName $DevUser -Password $devPlain -ForbiddenDb $TestDb
+  Assert-CannotConnect -RoleName $TestUser -Password $testPlain -ForbiddenDb $DevDb
+
+  # Production isolation: BOTH roles must be DENIED access to $ProdDb.
   if ($prodExists -eq '1') {
-    $env:PGPASSWORD = $testPlain
-    & psql -h $DbHost -p $DbPort -U $TestUser -d $ProdDb -v ON_ERROR_STOP=1 -c "select 1;" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-      Write-Warning "SECURITY CHECK FAILED: '$TestUser' CAN connect to '$ProdDb'. Check pg_hba.conf and PUBLIC CONNECT grants."
-      exit 2
-    } else {
-      Write-Host "Isolation verified: '$TestUser' CANNOT connect to '$ProdDb'."
-    }
+    Assert-CannotConnect -RoleName $DevUser -Password $devPlain -ForbiddenDb $ProdDb
+    Assert-CannotConnect -RoleName $TestUser -Password $testPlain -ForbiddenDb $ProdDb
   } else {
-    Write-Host "Note: Protected DB '$ProdDb' not present on this local instance (nothing to probe)."
+    Write-Host "Note: Protected DB '$ProdDb' not present on this local instance."
   }
 
   Write-Host ""
-  Write-Host "Next steps:"
-  Write-Host "  1. Create a separate .env inside this worktree (do NOT copy production .env)."
-  Write-Host "  2. Set APP_PORT=3300, RUNO_ENABLED=false, RUNO_AUTO_SYNC=false, and all 7 ESCALATION_* flags=false."
-  Write-Host "  3. Set DATABASE_URL=postgres://${DevUser}:<password>@${DbHost}:${DbPort}/${DevDb}"
-  Write-Host "  4. Run npm ci && npm run db:migrate in this worktree."
+  Write-Host "ALL ISOLATION CHECKS PASSED."
+  exit 0
 } finally {
   $env:PGPASSWORD = $prevPgPass
 }

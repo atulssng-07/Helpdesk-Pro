@@ -261,7 +261,7 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
       </div>
 
       <div className="cc-filters card">
-        <div className="seg" role="group" aria-label="Period">
+        <div className="seg" role="group" aria-label="Period" style={{ flexWrap: 'wrap' }}>
           {PRESETS.map((p) => (
             <button key={p.key} type="button" className={preset === p.key ? 'on' : ''} onClick={() => set({ preset: p.key, ...(p.key !== 'custom' ? { from: '', to: '' } : { from: from || `${today.slice(0, 7)}-01`, to: to || today }) })}>
               {p.label}
@@ -359,7 +359,7 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
                 />
               </div>
 
-              <div className="dash-row cc-row">
+              <div className="dash-row cc-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
                 <section className="card">
                   <h2 className="section-title">Open / Resolved / Closed Status Distribution</h2>
                   <p className="small muted">{rangeText} · Source: {s.workOrders.source}</p>
@@ -382,9 +382,9 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
           )}
 
           {/* 6 & 7. Engineer Workload & Customer Feedback */}
-          <div className="dash-row cc-row">
+          <div className="dash-row cc-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
             <section className="card">
-              <div className="card-head">
+              <div className="card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <div>
                   <h2 className="section-title">Engineer Workload Comparison</h2>
                   <p className="small muted">Open vs resolved work orders ({rangeText})</p>
@@ -471,9 +471,9 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
           )}
 
           {/* 9, 10, 11. Attendance, Escalations V2, AMC & Warranty */}
-          <div className="dash-row cc-row">
+          <div className="dash-row cc-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
             <section className="card">
-              <div className="card-head">
+              <div className="card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
                 <h2 className="section-title">Lystloc Attendance Summary</h2>
                 <Link to="/lystloc" className="link-btn small">Attendance →</Link>
               </div>
@@ -538,6 +538,7 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
                     <Card label="High / Critical" value={s.integrationHealth.errors.criticalErrors} tone={s.integrationHealth.errors.criticalErrors ? 'bad' : 'good'} />
                   </div>
                   {s.integrationHealth.syncs.length ? (
+                    <div style={{ overflowX: 'auto' }}>
                     <table className="table small">
                       <thead><tr><th>Source</th><th>Entity</th><th>Status</th><th>Last Run</th></tr></thead>
                       <tbody>
@@ -551,6 +552,7 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
                         ))}
                       </tbody>
                     </table>
+                    </div>
                   ) : <p className="muted small">No sync runs recorded in this isolated environment.</p>}
                 </>
               ) : <p className="muted small">{s.integrationHealth.reason}</p>}
@@ -565,7 +567,8 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
               <p className="small muted">
                 Authoritative financial reporting is <strong>not enabled</strong>. No unverified revenue, profit, loss, or paid/unpaid numbers are shown.
               </p>
-              <table className="table small" style={{ marginTop: 8 }}>
+              <div style={{ overflowX: 'auto', marginTop: 8 }}>
+              <table className="table small">
                 <thead><tr><th>Module</th><th>Status</th><th>Notes</th></tr></thead>
                 <tbody>
                   {data.financialReadiness.items.map((item) => (
@@ -577,6 +580,7 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
                   ))}
                 </tbody>
               </table>
+              </div>
             </section>
           </div>
         </>
