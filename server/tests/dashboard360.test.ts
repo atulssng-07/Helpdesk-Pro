@@ -27,11 +27,18 @@ async function setup() {
   const w3 = await wo(site2.id, cat2.id, sub2.id, 'Slow Wi-Fi in hostel');
   await wo(otherSite.id, cat.id, sub.id, 'Other customer camera', other.id, otherContact.id);
   // w1 resolved 10 hours after logging, rated 4
-  const logged = new Date(Date.now() - 12 * 3600_000);
+  // Keep w1 deterministically inside the current IST calendar month (prevents month/year-end flake on day 1).
+  const istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const istMonthStart = new Date(`${istToday.slice(0, 7)}-01T00:00:00+05:30`);
+  const candidateLogged = new Date(Date.now() - 12 * 3600_000);
+  const logged = candidateLogged < istMonthStart ? new Date(istMonthStart.getTime() + 60_000) : candidateLogged;
+  const nowMs = Date.now();
+  const resolvedAt = new Date(Math.min(nowMs, logged.getTime() + 10 * 3600_000));
+  const expectedResolutionHrs = Math.round(((resolvedAt.getTime() - logged.getTime()) / 3600_000) * 10) / 10;
   await db.update(tickets).set({ createdAt: logged }).where(eq(tickets.id, w1.id));
-  await db.update(tickets).set({ status: 'Resolved', resolvedAt: new Date(logged.getTime() + 10 * 3600_000), feedbackRating: 4, feedbackAt: new Date() }).where(eq(tickets.id, w1.id));
+  await db.update(tickets).set({ status: 'Resolved', resolvedAt, feedbackRating: 4, feedbackAt: new Date(nowMs) }).where(eq(tickets.id, w1.id));
   await db.update(tickets).set({ status: 'Visit Required' }).where(eq(tickets.id, w3.id));
-  return { app, coord, customer, other, site, site2, cat, cat2, w1, w2, w3 };
+  return { app, coord, customer, other, site, site2, cat, cat2, w1, w2, w3, expectedResolutionHrs };
 }
 
 const kpi = (body: { kpis: { key: string; value: number | null }[] }, key: string) => body.kpis.find((k) => k.key === key)?.value;
@@ -39,7 +46,7 @@ const conn = (body: { connections: { items: { key: string; count: number | null 
 
 describe('customer 360° dashboard', () => {
   it('counts only this customer, splits created / completed / open / pending, follows filters and the date range', async () => {
-    const { coord, customer, site2, cat, w1 } = await setup();
+    const { coord, customer, site2, cat, w1, expectedResolutionHrs } = await setup();
     const d = (await coord.get(`/api/customers/${customer.id}/dashboard?range=month`).expect(200)).body;
     expect(d.header).toMatchObject({ title: 'Welham Boys School', typeLabel: 'Customer' });
     expect(kpi(d, 'wo')).toBe(3); // the other customer's work order is not counted
@@ -47,7 +54,7 @@ describe('customer 360° dashboard', () => {
     expect(kpi(d, 'woOpen')).toBe(1); // w2 New
     expect(kpi(d, 'woPending')).toBe(1); // w3 Visit Required
     expect(conn(d, 'wo')).toBe(3);
-    expect(d.metrics.find((m: { key: string }) => m.key === 'resolution')).toMatchObject({ value: 10, n: 1 });
+    expect(d.metrics.find((m: { key: string }) => m.key === 'resolution')).toMatchObject({ value: expectedResolutionHrs, n: 1 });
     expect(d.metrics.find((m: { key: string }) => m.key === 'feedback')).toMatchObject({ value: 4, n: 1 });
     expect(d.metrics.find((m: { key: string }) => m.key === 'repeat').value).toBe(1); // w2 repeats w1 (same site + sub-category)
     expect(d.charts.find((c: { key: string }) => c.key === 'categories').rows).toEqual([

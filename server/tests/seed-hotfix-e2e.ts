@@ -93,14 +93,20 @@ async function main() {
         .select({ id: docPermissions.id, doctype: docPermissions.doctype })
         .from(docPermissions)
         .where(eq(docPermissions.roleId, callRole!.id));
-      if (!existingPerms.some((p) => p.doctype === 'Call Management')) {
+      const existingCallPerm = existingPerms.find((p) => p.doctype === 'Call Management');
+      if (!existingCallPerm) {
         await tx.insert(docPermissions).values({
           roleId: callRole!.id,
           doctype: 'Call Management',
           actions: ['read'],
-          onlyIfOwner: false,
+          onlyIfOwner: true,
           permlevel: 0,
         });
+      } else {
+        await tx
+          .update(docPermissions)
+          .set({ actions: ['read'], onlyIfOwner: true, isEnabled: true })
+          .where(eq(docPermissions.id, existingCallPerm.id));
       }
 
       const [adminRole] = await tx.select({ id: roles.id }).from(roles).where(eq(roles.name, 'Admin')).limit(1);

@@ -32,10 +32,13 @@ $isDynamicRbacOnly = [bool]$DynamicRbacOnly
 
 $ErrorActionPreference = 'Stop'
 
-$Worktree = 'C:\projects\helpdesk-pro.worktrees\hotfix-runo-lystloc'
+$Worktree = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path (Join-Path $Worktree 'package.json'))) {
+  throw "ABORTED: Resolved worktree '$Worktree' does not contain package.json."
+}
 
-# Reuse verified isolated DB safety library from run-escalation-e2e.ps1
-. "$Worktree\scripts\run-escalation-e2e.ps1" -LibraryOnly
+# Reuse verified isolated DB safety library from run-escalation-e2e.ps1 in the SAME worktree
+. (Join-Path $PSScriptRoot 'run-escalation-e2e.ps1') -LibraryOnly
 
 function Test-PgFalseFlag {
   param([string]$Value)
