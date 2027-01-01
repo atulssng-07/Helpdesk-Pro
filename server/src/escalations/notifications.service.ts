@@ -252,7 +252,9 @@ export async function processDeliveryOutbox(db: Db, _pool: pg.Pool, opts: Worker
       .limit(1);
 
     const payload = (d.payloadSnapshot ?? {}) as Record<string, unknown>;
-    const kind = String(payload.kind ?? 'opened');
+    const kind = String(payload.kind ?? payload.event ?? 'opened');
+    const isV2 = payload.version === 2;
+    const v2Event = isV2 ? String(payload.event ?? '') : '';
 
     // Suppress obsolete queued reminders or inactive recipients
     if (!esc || !user || !user.isActive) {
@@ -282,6 +284,22 @@ export async function processDeliveryOutbox(db: Db, _pool: pg.Pool, opts: Worker
       const [sup] = await db
         .update(escalationDeliveries)
         .set({ status: 'SKIPPED', lastError: 'Recipient no longer authorized for escalation or source record.', updatedAt: now })
+        .where(ownsClaim())
+        .returning({ id: escalationDeliveries.id });
+      if (sup) out.suppressed++;
+      continue;
+    }
+
+    // Suppress stale V2 progression/reminder deliveries once resolved or cancelled.
+    // Acknowledgement and in-progress intentionally do NOT suppress V2 progression.
+    if (
+      isV2 &&
+      (v2Event === 'progressed_to_level_2' || v2Event === 'progressed_to_level_3' || v2Event === 'level_3_reminder' || v2Event === 'entered_level_1') &&
+      (esc.status === 'RESOLVED' || esc.status === 'CANCELLED')
+    ) {
+      const [sup] = await db
+        .update(escalationDeliveries)
+        .set({ status: 'SKIPPED', lastError: `Stale Hierarchy V2 event (${v2Event}) suppressed (escalation is ${esc.status}).`, updatedAt: now })
         .where(ownsClaim())
         .returning({ id: escalationDeliveries.id });
       if (sup) out.suppressed++;
@@ -453,6 +471,8 @@ export async function enqueueDueReminders(db: Db, opts: { remindersEnabled: bool
         eq(escalations.status, 'OPEN'),
         isNull(escalationRules.deletedAt),
         eq(escalationRules.isActive, true),
+        // Exclude V2-managed escalations so legacy reminders cannot duplicate notifications or overwrite nextReminderAt.
+        sql`coalesce(${escalations.contextSnapshot}->'hierarchyV2'->>'version', '') <> '2'`,
         lte(sql`coalesce(${escalations.nextReminderAt}, ${escalations.breachedAt} + make_interval(mins => ${escalationRules.reminderIntervalMinutes}))`, now),
       ),
     )

@@ -15,6 +15,7 @@ import { escalationRuns } from '../db/schema.js';
 import { evaluateEscalations, type EvaluationSummary } from './engine.service.js';
 import { readSchedulerCursor, writeSchedulerCursor } from './cursor.js';
 import { enqueueDueReminders, processDeliveryOutbox, type EmailSenderFn, type WorkerSummary } from './notifications.service.js';
+import { processHierarchyV2Tick, type HierarchyV2TickSummary } from './hierarchy-v2.service.js';
 
 /** Fixed 64-bit PostgreSQL advisory lock key dedicated exclusively to the Escalation Matrix scheduler. */
 export const ESCALATION_LOCK_KEY = '724910385201';
@@ -24,6 +25,7 @@ export type TickResult = {
   skippedReason?: string;
   evaluation?: EvaluationSummary;
   remindersEnqueued?: number;
+  hierarchyV2?: HierarchyV2TickSummary;
   deliveries?: WorkerSummary;
 };
 
@@ -79,6 +81,12 @@ export async function runEscalationTick(
       updatedAt: new Date().toISOString(),
     });
 
+    const hierarchyV2 = await processHierarchyV2Tick(db, {
+      enabled: esc.hierarchyV2Enabled || (config.env === 'test' && Boolean(opts.allowInTest)),
+      timezone: config.timezone,
+      now: opts.now,
+    });
+
     const remindersEnqueued = await enqueueDueReminders(db, {
       remindersEnabled: esc.remindersEnabled,
       now: opts.now,
@@ -93,7 +101,7 @@ export async function runEscalationTick(
       emailSender: opts.emailSender,
     });
 
-    return { locked: true, evaluation, remindersEnqueued, deliveries };
+    return { locked: true, evaluation, remindersEnqueued, hierarchyV2, deliveries };
   } finally {
     if (acquired) {
       await client.query(`select pg_advisory_unlock(${ESCALATION_LOCK_KEY}::bigint)`).catch(() => undefined);

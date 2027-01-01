@@ -12,6 +12,7 @@ import {
   TRIGGER_LABELS,
   type EscalationItem,
 } from './shared';
+import { HierarchyV2DetailCard } from './HierarchyV2Panel';
 
 type ActionRow = {
   id: number;
@@ -130,6 +131,8 @@ export function EscalationDetail() {
 
       {actionMsg && <div className="alert alert-success" role="status">{actionMsg}</div>}
       {actionErr && <div className="alert alert-error" role="alert">{actionErr}</div>}
+
+      <HierarchyV2DetailCard escalationId={item.id} />
 
       <div className="card" style={{ padding: 16, marginBottom: 16 }}>
         <h2 style={{ fontSize: 15, marginTop: 0 }}>Escalation Details</h2>

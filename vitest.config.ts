@@ -8,6 +8,7 @@ const UNIT_TESTS = [
   'server/tests/escalation-unit.test.ts',
   'server/tests/escalation-engine-unit.test.ts',
   'server/tests/escalation-phase4-unit.test.ts',
+  'server/tests/escalation-hierarchy-v2-unit.test.ts',
   'server/tests/hotfix-lystloc-guard-unit.test.ts',
   'server/tests/runo-scheduler-lystloc-retry-unit.test.ts',
   'server/tests/dynamic-rbac-unit.test.ts',

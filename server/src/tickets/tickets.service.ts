@@ -23,6 +23,7 @@ import { and, asc, count, desc, eq, gte, ilike, inArray, isNull, notInArray, or,
 import { z } from 'zod';
 import type { Db } from '../db/client.js';
 import { autoGenerate } from '../feedback/portal.service.js';
+import { syncHierarchyV2FromSourceTicket } from '../escalations/hierarchy-v2.service.js';
 import { checkProject } from '../projects/projects.service.js';
 import { siteFloors,
   ACTIVITY_TYPES,
@@ -1096,6 +1097,17 @@ export async function changeStatus(db: Db, ticketId: number, raw: unknown, ctx: 
     if (to === 'Resolved') await autoGenerate(tx, ticketId, ctx.userId);
     await log(tx, ticketId, 'Status change', note ? `${message} ${reopened || to === 'Cancelled' ? 'Reason' : 'Note'}: ${note}` : message, ctx.userId);
     return row!;
+  }).then(async (row) => {
+    if (to === 'Resolved' || to === 'Cancelled' || reopened) {
+      await syncHierarchyV2FromSourceTicket(db, ticketId, {
+        event: reopened ? 'reopened' : to === 'Resolved' ? 'resolved' : 'cancelled',
+        actorUserId: ctx.userId,
+        note: note || message,
+        timezone: ctx.timezone,
+        now,
+      });
+    }
+    return row;
   });
 }
 

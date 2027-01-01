@@ -70,6 +70,11 @@ import {
   listEscalations,
   resolveEscalation,
 } from './escalations/escalations.service.js';
+import {
+  advanceEscalationHierarchyV2,
+  getHierarchyV2ForEscalation,
+  getHierarchyV2Overview,
+} from './escalations/hierarchy-v2.service.js';
 import { evaluateEscalations } from './escalations/engine.service.js';
 import { escalationOperationalStatus, listEscalationDeliveries } from './escalations/notifications.service.js';
 import { aggregateSnapshots, loadMultiDateSnapshots } from './runo/snapshots.js';
@@ -1805,6 +1810,25 @@ export function apiRoutes(
   api.get('/escalations/dashboard', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(await escalationDashboard(db, req.query as Record<string, unknown>, viewer(req), config.timezone));
+  });
+  api.get('/escalations/hierarchy-v2/overview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getHierarchyV2Overview(db, viewer(req), config.timezone));
+  });
+  api.get('/escalations/:escalationId/hierarchy-v2', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getHierarchyV2ForEscalation(db, id(req, 'escalationId', 'Escalation'), viewer(req), config.timezone));
+  });
+  api.post('/escalations/:escalationId/hierarchy-v2/advance', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const canAdvance = req.access!.isAdmin || level(req.access!, 'Escalation Rule', 'settings') === 'all';
+    if (!canAdvance) {
+      throw new HttpError(403, 'Not permitted: advancing Escalation Hierarchy V2 requires Admin or Escalation Rule settings access.');
+    }
+    if ((!config.escalation.engineEnabled || !config.escalation.hierarchyV2Enabled) && config.env !== 'test') {
+      throw new HttpError(409, 'Escalation Hierarchy V2 automation is disabled (ESCALATION_ENGINE_ENABLED / ESCALATION_HIERARCHY_V2_ENABLED).');
+    }
+    res.json(await advanceEscalationHierarchyV2(db, id(req, 'escalationId', 'Escalation'), { actorId: req.user!.id, timezone: config.timezone }));
   });
   api.get('/escalations/operations/status', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');

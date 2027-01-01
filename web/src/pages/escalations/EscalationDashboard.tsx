@@ -12,6 +12,7 @@ import {
   TRIGGER_LABELS,
   type EscalationItem,
 } from './shared';
+import { HierarchyV2OverviewSection } from './HierarchyV2Panel';
 
 type DashboardData = {
   cards: {
@@ -319,6 +320,8 @@ export function EscalationDashboard() {
             )}
             {data.trend && <TrendChart rows={data.trend} />}
           </div>
+
+          <HierarchyV2OverviewSection />
 
           <div className="card" style={{ padding: 16 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>

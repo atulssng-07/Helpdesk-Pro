@@ -87,6 +87,7 @@ const schema = z.object({
   ESCALATION_IN_APP_NOTIFICATIONS_ENABLED: bool(false),
   ESCALATION_EXTERNAL_NOTIFICATIONS_ENABLED: bool(false),
   ESCALATION_REMINDERS_ENABLED: bool(false),
+  ESCALATION_HIERARCHY_V2_ENABLED: bool(false),
   ESCALATION_INTERVAL_SECONDS: int(300),
   ESCALATION_DELIVERY_MAX_ATTEMPTS: int(3),
   LOCATION_KEEP_DAYS: int(90),
@@ -145,6 +146,7 @@ export type Config = {
     inAppNotificationsEnabled: boolean;
     externalNotificationsEnabled: boolean;
     remindersEnabled: boolean;
+    hierarchyV2Enabled: boolean;
     intervalSeconds: number;
     deliveryMaxAttempts: number;
   };
@@ -206,6 +208,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       inAppNotificationsEnabled: e.ESCALATION_IN_APP_NOTIFICATIONS_ENABLED,
       externalNotificationsEnabled: e.ESCALATION_EXTERNAL_NOTIFICATIONS_ENABLED,
       remindersEnabled: e.ESCALATION_REMINDERS_ENABLED,
+      hierarchyV2Enabled: e.ESCALATION_HIERARCHY_V2_ENABLED,
       intervalSeconds: Math.max(30, Math.min(e.ESCALATION_INTERVAL_SECONDS, 86_400)),
       deliveryMaxAttempts: Math.max(1, Math.min(e.ESCALATION_DELIVERY_MAX_ATTEMPTS, 10)),
     },

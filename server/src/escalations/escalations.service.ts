@@ -21,6 +21,7 @@ import type { Db } from '../db/client.js';
 import {
   customers,
   escalationActions,
+  escalationDeliveries,
   escalations,
   ESCALATION_LEVELS,
   ESCALATION_SOURCE_TYPES,
@@ -38,6 +39,7 @@ import { canOnTicket, level, type Access } from '../auth/permissions.js';
 import { HttpError, invalid, notFound } from '../lib/errors.js';
 import { buildOccurrenceKey, nextEscalationNo } from './identity.js';
 import { assertActiveUsers } from './recipients.js';
+import { recordHierarchyV2LifecycleEvent } from './hierarchy-v2.service.js';
 
 export type EscalationRow = typeof escalations.$inferSelect;
 export type Viewer = { userId: number; access: Access };
@@ -50,7 +52,7 @@ export const ESCALATION_ALLOWED_MOVES: Record<EscalationStatus, readonly Escalat
   CANCELLED: [],
 };
 
-function scopeCondition(viewer: Viewer): SQL {
+export function scopeCondition(viewer: Viewer): SQL {
   if (viewer.access.isAdmin) return sql`true`;
   const escLevel = level(viewer.access, 'Escalation', 'read');
   if (!escLevel) return sql`false`;
@@ -578,6 +580,17 @@ export async function addEscalationInstruction(db: Db, id: number, raw: unknown,
       })
       .returning();
     return { escalation: updated!, action: action! };
+  }).then(async (res) => {
+    const v2 = (res.escalation.contextSnapshot as { hierarchyV2?: { version?: number; currentLevel?: number } } | null)?.hierarchyV2;
+    if (v2?.version === 2 && (v2.currentLevel === 1 || v2.currentLevel === 2)) {
+      await recordHierarchyV2LifecycleEvent(db, id, {
+        event: v2.currentLevel === 1 ? 'coordinator_action' : 'manager_action',
+        actorUserId: viewer.userId,
+        note: parsed.data.note,
+        now,
+      });
+    }
+    return res;
   });
 }
 
@@ -647,7 +660,33 @@ export async function resolveEscalation(db: Db, id: number, raw: unknown, viewer
       actorId: viewer.userId,
       note: parsed.data.note,
     });
+    // Immediately cancel any stale PENDING V2 progression/reminder deliveries inside the same transaction.
+    await tx
+      .update(escalationDeliveries)
+      .set({
+        status: 'SKIPPED',
+        lastError: 'Suppressed on escalation resolution.',
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(escalationDeliveries.escalationId, id),
+          eq(escalationDeliveries.status, 'PENDING'),
+          sql`${escalationDeliveries.payloadSnapshot}->>'event' in ('entered_level_1', 'progressed_to_level_2', 'progressed_to_level_3', 'level_3_reminder')`,
+        ),
+      );
     return updated!;
+  }).then(async (updated) => {
+    const v2 = (updated.contextSnapshot as { hierarchyV2?: { version?: number } } | null)?.hierarchyV2;
+    if (v2?.version === 2) {
+      await recordHierarchyV2LifecycleEvent(db, id, {
+        event: 'resolved',
+        actorUserId: viewer.userId,
+        note: parsed.data.note,
+        now,
+      });
+    }
+    return updated;
   });
 }
 
@@ -678,6 +717,32 @@ export async function cancelEscalation(db: Db, id: number, raw: unknown, viewer:
       actorId: viewer.userId,
       note: parsed.data.reason,
     });
+    // Immediately cancel any stale PENDING V2 progression/reminder deliveries inside the same transaction.
+    await tx
+      .update(escalationDeliveries)
+      .set({
+        status: 'SKIPPED',
+        lastError: 'Suppressed on escalation cancellation.',
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(escalationDeliveries.escalationId, id),
+          eq(escalationDeliveries.status, 'PENDING'),
+          sql`${escalationDeliveries.payloadSnapshot}->>'event' in ('entered_level_1', 'progressed_to_level_2', 'progressed_to_level_3', 'level_3_reminder')`,
+        ),
+      );
     return updated!;
+  }).then(async (updated) => {
+    const v2 = (updated.contextSnapshot as { hierarchyV2?: { version?: number } } | null)?.hierarchyV2;
+    if (v2?.version === 2) {
+      await recordHierarchyV2LifecycleEvent(db, id, {
+        event: 'cancelled',
+        actorUserId: viewer.userId,
+        note: parsed.data.reason,
+        now,
+      });
+    }
+    return updated;
   });
 }
