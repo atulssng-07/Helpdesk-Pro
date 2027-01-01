@@ -7,6 +7,7 @@ import { addPhoto, photoRules, savePhotoRules, approveReport, listReports, photo
 import { makeReportPdf } from './service-reports/pdf.js';
 import { ticketsWorkbook } from './tickets/export.js';
 import { commandCentre } from './dashboard/command.service.js';
+import { getDirectorFilters, getDirectorOverview } from './dashboard/director.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
@@ -1128,6 +1129,15 @@ export function apiRoutes(
     res.setHeader('Cache-Control', 'no-store');
     res.json(await commandCentre(db, dashCtx(req), req.query as Record<string, unknown>));
   });
+  // Director Operational Command Centre MVP (read-only local PG analytics, zero live provider calls)
+  api.get('/director/filters', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getDirectorFilters(db, dashCtx(req)));
+  });
+  api.get('/director/overview', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getDirectorOverview(db, dashCtx(req), req.query as Record<string, unknown>));
+  });
   api.get('/dashboard/:key', async (req, res) => {
     const key = String(req.params.key);
     checkKey(key);
@@ -1137,6 +1147,7 @@ export function apiRoutes(
       if (!dashboardsFor(req.access!).some((d) => d.key === 'home')) throw new HttpError(403, 'No access.');
       return res.json(await homeDashboard(db, dashCtx(req), month));
     }
+    if (key === 'director') return res.json(await getDirectorOverview(db, dashCtx(req), req.query as Record<string, unknown>));
     if (key === 'calls') return res.json(await callsDashboard(db, dashCtx(req)));
     if (key === 'tickets') return res.json(await ticketsDashboard(db, dashCtx(req), month));
     if (key === 'amc') return res.json(await amcDashboard(db, dashCtx(req)));

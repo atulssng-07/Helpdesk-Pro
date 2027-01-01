@@ -15,6 +15,7 @@ type Ctx = Viewer & { timezone: string };
 
 export const DASHBOARDS = [
   { key: 'home', label: 'Home', needs: ['Service Call', 'Ticket'] as const },
+  { key: 'director', label: 'Director Command Centre', needs: ['Ticket', 'Escalation'] as const },
   { key: 'calls', label: 'Service Calls', needs: ['Service Call'] as const },
   { key: 'tickets', label: 'Work Orders', needs: ['Ticket'] as const },
   { key: 'amc', label: 'AMC', needs: ['AMC Contract'] as const },
@@ -22,7 +23,12 @@ export const DASHBOARDS = [
 ];
 
 export function dashboardsFor(access: Access) {
-  return DASHBOARDS.filter((d) => d.needs.some((n) => can(access, n, 'report'))).map(({ key, label }) => ({ key, label }));
+  return DASHBOARDS.filter((d) => {
+    if (d.key === 'director') {
+      return access.isAdmin || level(access, 'Ticket', 'report') === 'all' || level(access, 'Escalation', 'report') === 'all';
+    }
+    return d.needs.some((n) => can(access, n, 'report'));
+  }).map(({ key, label }) => ({ key, label }));
 }
 
 const rows = async <T>(db: Db, q: SQL) => (await db.execute(q)).rows as T[];

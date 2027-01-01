@@ -9,6 +9,7 @@ import { ago } from '../components/maps';
 import { useCan } from '../App';
 import { PerformanceView } from './performance/Performance';
 import { CommandCentre } from './home/CommandCentre';
+import { DirectorCommandCentre } from './home/DirectorCommandCentre';
 
 type Dash = { key: string; label: string };
 type Row = Record<string, unknown>;
@@ -63,11 +64,12 @@ export function Home() {
       <select className="dash-select" value={current?.key} onChange={(e) => choose(e.target.value)} aria-label="Dashboard">
         {dashboards.map((d) => (
           <option key={d.key} value={d.key}>
-            {d.label === 'Home' ? 'Command centre' : `${d.label} dashboard`}
+            {d.label === 'Home' ? 'Command centre' : d.key === 'director' ? 'Director Command Centre' : `${d.label} dashboard`}
           </option>
         ))}
       </select>
     ) : null;
+  if (current?.key === 'director') return <DirectorCommandCentre picker={picker} />;
   if (current?.key === 'home')
     return (
       <>
