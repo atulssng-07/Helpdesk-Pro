@@ -5,6 +5,7 @@ import { and, eq } from 'drizzle-orm';
 import { db, loggedIn, makeContact, makeCustomer, makeUser, testApp, ZONE } from './helpers.js';
 import { callEngineers, callReschedules, callVisitDays, serviceCalls, sites } from '../src/db/schema.js';
 import { zoned } from '../src/performance/checkins.service.js';
+import { clearLystlocEndpointCooldown } from '../src/performance/lystloc-adapter.js';
 
 const TZ = 'Asia/Kolkata';
 const KEY = 'k'.repeat(32);
@@ -31,6 +32,7 @@ const SITE_A = { lat: 30.3165, lng: 78.0322 };
 const SITE_B = { lat: 30.35, lng: 78.07 }; // ~5 km from A
 
 async function setup(env: Record<string, string> = {}) {
+  clearLystlocEndpointCooldown();
   const t = testApp({ LOCATION_API_KEY: KEY, ...env });
   await makeUser('coordinator', 'test-pass-123', true, 'Admin');
   const coord = await loggedIn(t.app, 'coordinator');

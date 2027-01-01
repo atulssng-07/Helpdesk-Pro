@@ -101,14 +101,14 @@ describe('Runo foundation database and permissions (isolated *_test database onl
       `INSERT INTO roles (name, description, is_system, is_active) VALUES ('Call ReadOnly Test', 'Test', false, true) RETURNING id`,
     )).rows[0];
     await pool.query(
-      `INSERT INTO doc_permissions (role_id, doctype, actions, only_if_owner, permlevel) VALUES ($1, 'Call Management', ARRAY['read']::text[], false, 0)`,
+      `INSERT INTO doc_permissions (role_id, doctype, actions, only_if_owner, permlevel) VALUES ($1, 'Call Management', ARRAY['read']::text[], true, 0)`,
       [roRoleRow.id],
     );
     const roleRow = (await pool.query(
       `INSERT INTO roles (name, description, is_system, is_active) VALUES ('Call Agent Test', 'Test', false, true) RETURNING id`,
     )).rows[0];
     await pool.query(
-      `INSERT INTO doc_permissions (role_id, doctype, actions, only_if_owner, permlevel) VALUES ($1, 'Call Management', ARRAY['read', 'write']::text[], false, 0)`,
+      `INSERT INTO doc_permissions (role_id, doctype, actions, only_if_owner, permlevel) VALUES ($1, 'Call Management', ARRAY['read', 'write']::text[], true, 0)`,
       [roleRow.id],
     );
     await pool.query(
@@ -253,7 +253,7 @@ describe('Runo foundation database and permissions (isolated *_test database onl
     )).rows[0];
     await pool.query(
       `INSERT INTO doc_permissions (role_id, doctype, actions, only_if_owner, permlevel) VALUES
-         ($1, 'Call Management', ARRAY['read','write']::text[], false, 0),
+         ($1, 'Call Management', ARRAY['read','write']::text[], true, 0),
          ($1, 'Ticket', ARRAY['read','create']::text[], true, 0),
          ($1, 'Ticket', ARRAY['read','write']::text[], false, 1),
          ($1, 'Customer', ARRAY['read']::text[], false, 0)`,

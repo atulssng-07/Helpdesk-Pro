@@ -466,3 +466,160 @@ export function loadMultiDateSnapshots(params: {
     items,
   };
 }
+
+/**
+ * Aggregates one or more per-employee historical snapshot payloads into a single
+ * deduplicated view without hardcoding counts or hiding identity conflicts.
+ * Optionally excludes records whose externalCallId already exists in PostgreSQL
+ * so overlapping DB + snapshot records are never double-counted.
+ */
+export function aggregateSnapshots(
+  snapshots: MultiDateSnapshotResult[],
+  opts?: { label?: string; excludeExternalCallIds?: ReadonlySet<string> },
+): MultiDateSnapshotResult & { dbOverlapsExcluded: number } {
+  const seenFingerprints = new Set<string>();
+  const combined: SnapshotCallItem[] = [];
+  const datesSet = new Set<string>();
+  const incompleteDatesSet = new Set<string>();
+  let duplicatesRemoved = 0;
+  let dbOverlapsExcluded = 0;
+  let skippedIdentityMismatchFiles = 0;
+  let fileCount = 0;
+  let latestCapturedAt = '';
+  let availableCount = 0;
+
+  for (const snap of snapshots) {
+    if (snap.available) availableCount += 1;
+    fileCount += snap.fileCount;
+    duplicatesRemoved += snap.duplicatesRemoved;
+    skippedIdentityMismatchFiles += snap.skippedIdentityMismatchFiles ?? 0;
+    if (snap.capturedAt && snap.capturedAt > latestCapturedAt) latestCapturedAt = snap.capturedAt;
+    for (const d of snap.dates) datesSet.add(d);
+    for (const d of snap.incompleteDates) incompleteDatesSet.add(d);
+
+    for (const item of snap.items) {
+      if (opts?.excludeExternalCallIds?.has(item.externalCallId)) {
+        dbOverlapsExcluded += 1;
+        continue;
+      }
+      if (seenFingerprints.has(item.fingerprint)) {
+        duplicatesRemoved += 1;
+        continue;
+      }
+      seenFingerprints.add(item.fingerprint);
+      combined.push(item);
+    }
+  }
+
+  const idToFingerprints = new Map<string, Set<string>>();
+  for (const r of combined) {
+    let set = idToFingerprints.get(r.externalCallId);
+    if (!set) {
+      set = new Set();
+      idToFingerprints.set(r.externalCallId, set);
+    }
+    set.add(r.fingerprint);
+  }
+  const conflictingIds = new Set<string>();
+  for (const [id, fps] of idToFingerprints.entries()) {
+    if (fps.size > 1) conflictingIds.add(id);
+  }
+
+  const items: SnapshotCallItem[] = combined
+    .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())
+    .map((r, idx) => ({
+      ...r,
+      id: idx + 1,
+      identityConflict: conflictingIds.has(r.externalCallId),
+    }));
+
+  const dates = Array.from(datesSet).sort();
+  const perDateMap = new Map<string, SnapshotPerDate>();
+  for (const d of dates) {
+    perDateMap.set(d, {
+      date: d,
+      total: 0,
+      incoming: 0,
+      outgoing: 0,
+      missed: 0,
+      totalDurationSeconds: 0,
+      matched: 0,
+      ambiguous: 0,
+      internal: 0,
+      unmatched: 0,
+    });
+  }
+  for (const x of items) {
+    let bucket = perDateMap.get(x.sourceDate);
+    if (!bucket) {
+      bucket = {
+        date: x.sourceDate,
+        total: 0,
+        incoming: 0,
+        outgoing: 0,
+        missed: 0,
+        totalDurationSeconds: 0,
+        matched: 0,
+        ambiguous: 0,
+        internal: 0,
+        unmatched: 0,
+      };
+      perDateMap.set(x.sourceDate, bucket);
+    }
+    bucket.total += 1;
+    bucket[x.direction] += 1;
+    bucket.totalDurationSeconds += x.durationSeconds;
+    bucket[x.contactMatchStatus] += 1;
+  }
+  const perDate = Array.from(perDateMap.values()).sort((a, b) => b.date.localeCompare(a.date));
+
+  const total = items.length;
+  const incoming = items.filter((x) => x.direction === 'incoming').length;
+  const outgoing = items.filter((x) => x.direction === 'outgoing').length;
+  const missed = items.filter((x) => x.direction === 'missed').length;
+  const totalDurationSeconds = items.reduce((s, x) => s + x.durationSeconds, 0);
+  const matched = items.filter((x) => x.contactMatchStatus === 'matched').length;
+  const ambiguous = items.filter((x) => x.contactMatchStatus === 'ambiguous').length;
+  const internal = items.filter((x) => x.contactMatchStatus === 'internal').length;
+  const unmatched = items.filter((x) => x.contactMatchStatus === 'unmatched').length;
+  const dateFrom = dates[0] ?? '';
+  const dateTo = dates[dates.length - 1] ?? '';
+  const incompleteDates = Array.from(incompleteDatesSet).sort();
+
+  return {
+    available: availableCount > 0 && fileCount > 0,
+    isHistoricalSnapshot: true,
+    readOnly: true,
+    complete: incompleteDates.length === 0,
+    incompleteDates,
+    skippedIdentityMismatchFiles,
+    date: dateFrom === dateTo ? dateFrom : `${dateFrom} to ${dateTo}`,
+    dateFrom,
+    dateTo,
+    dates,
+    fileCount,
+    capturedAt: latestCapturedAt,
+    employeeName: opts?.label ?? (snapshots.length === 1 ? snapshots[0]!.employeeName : 'All mapped employees'),
+    duplicatesRemoved,
+    dbOverlapsExcluded,
+    identityConflicts: conflictingIds.size,
+    perDate,
+    summary: {
+      mapped: true,
+      total,
+      incoming,
+      outgoing,
+      missed,
+      totalDurationSeconds,
+      avgDurationSeconds: total > 0 ? Math.round(totalDurationSeconds / total) : 0,
+      matched,
+      ambiguous,
+      internal,
+      unmatched,
+      followUpsPending: 0,
+      followUpsCompleted: 0,
+      linkedWorkOrders: 0,
+    } as MultiDateSnapshotResult['summary'],
+    items,
+  };
+}

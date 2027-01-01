@@ -1,6 +1,6 @@
 import { and, desc, eq, gte, ilike, inArray, lte, or, sql, type SQL } from 'drizzle-orm';
 import type { Access } from '../auth/permissions.js';
-import { canOnTicket } from '../auth/permissions.js';
+import { canOnTicket, level } from '../auth/permissions.js';
 import type { Db } from '../db/client.js';
 import {
   contacts,
@@ -14,6 +14,18 @@ import {
 import { HttpError, notFound } from '../lib/errors.js';
 
 export type CallViewer = { id: number; isAdmin: boolean; access?: Access };
+
+/** Admin or any role granting Call Management: read without "Only If Owner". Zero hardcoded role names. */
+export function hasAllRunoRead(viewer: CallViewer): boolean {
+  if (viewer.isAdmin) return true;
+  return viewer.access ? level(viewer.access, 'Call Management', 'read') === 'all' : false;
+}
+
+/** Admin or any role granting Call Management: write without "Only If Owner". Zero hardcoded role names. */
+export function hasAllRunoWrite(viewer: CallViewer): boolean {
+  if (viewer.isAdmin) return true;
+  return viewer.access ? level(viewer.access, 'Call Management', 'write') === 'all' : false;
+}
 
 export type CallQueryFilters = {
   search?: string;
@@ -54,7 +66,7 @@ export async function listRunoCalls(db: Db, viewer: CallViewer, filters: CallQue
   const pageSize = Math.max(1, Math.min(Math.trunc(filters.pageSize ?? 20) || 20, 100));
 
   const scopeConditions: SQL[] = [];
-  if (!viewer.isAdmin) {
+  if (!hasAllRunoRead(viewer)) {
     const allowedIds = await mappedRunoUserIds(db, viewer.id);
     if (!allowedIds.length) {
       return { items: [], total: 0, page, pageSize, pages: 1, mapped: false, employees: [] };
@@ -202,7 +214,7 @@ export async function listRunoCalls(db: Db, viewer: CallViewer, filters: CallQue
 /** Aggregated call summary honoring the exact same row-level isolation rules. */
 export async function getRunoSummary(db: Db, viewer: CallViewer) {
   let where: SQL | undefined;
-  if (!viewer.isAdmin) {
+  if (!hasAllRunoRead(viewer)) {
     const allowedIds = await mappedRunoUserIds(db, viewer.id);
     if (!allowedIds.length) {
       return {
@@ -284,7 +296,7 @@ export async function upsertRunoCallWorkflow(
     .limit(1);
   if (!call) throw notFound('Call record not found.');
 
-  if (!viewer.isAdmin) {
+  if (!hasAllRunoWrite(viewer)) {
     const allowedIds = await mappedRunoUserIds(db, viewer.id);
     if (!call.runoUserId || !allowedIds.includes(call.runoUserId)) {
       throw new HttpError(403, 'You do not have permission to update this call record.');

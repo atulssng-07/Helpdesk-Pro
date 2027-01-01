@@ -23,7 +23,7 @@ export const callPage = z.object({
   statusCode: z.literal(0),
   message: z.string(),
   data: z.object({
-    metadata: z.array(z.object({ total: positive, page: z.number().int().positive() })).length(1),
+    metadata: z.array(z.object({ total: positive, page: z.number().int().positive() })).max(1),
     data: z.array(z.unknown()).max(100),
   }),
 });
@@ -45,12 +45,28 @@ const allowedPaths = new Set(['callId', 'callerId', 'calledBy', 'name', 'custome
 
 export function validateCallPage(input: unknown, requestedPage: number): ValidatedCallPage {
   const envelope = callPage.safeParse(input);
-  if (!envelope.success || envelope.data.data.metadata[0]?.page !== requestedPage) {
+  if (!envelope.success) {
     throw new RunoContractError('Unexpected Runo call-log page envelope.');
+  }
+  const metaArr = envelope.data.data.metadata;
+  const rows = envelope.data.data.data;
+  let meta: { total: number; page: number };
+  if (metaArr.length === 0) {
+    // Verified live: Runo returns metadata=[] and data=[] with statusCode=0 on zero-call days (e.g. Sundays).
+    // Only accept empty metadata on page 1 when data is also empty; reject anything else as malformed.
+    if (rows.length !== 0 || requestedPage !== 1) {
+      throw new RunoContractError('Unexpected empty Runo call-log metadata.');
+    }
+    meta = { total: 0, page: requestedPage };
+  } else {
+    if (metaArr[0]!.page !== requestedPage) {
+      throw new RunoContractError('Unexpected Runo call-log page envelope.');
+    }
+    meta = metaArr[0]!;
   }
   const valid: ValidatedCallPage['valid'] = [];
   const rejected: RejectedCall[] = [];
-  envelope.data.data.data.forEach((record, index) => {
+  rows.forEach((record, index) => {
     const parsed = callLog.safeParse(record);
     if (parsed.success) valid.push({ index, call: parsed.data });
     else rejected.push({ index, reasons: [...new Set(parsed.error.issues.map((issue) => {
@@ -58,7 +74,7 @@ export function validateCallPage(input: unknown, requestedPage: number): Validat
       return `${allowedPaths.has(field) ? field : 'record'}:${issue.code}`;
     }))].sort() });
   });
-  return { metadata: envelope.data.data.metadata[0]!, valid, rejected };
+  return { metadata: meta, valid, rejected };
 }
 
 /** A policy is deliberately injected, never inferred from a sample of call IDs. */
