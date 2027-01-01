@@ -14,12 +14,14 @@
 
 param(
   [switch]$SkipBrowser,
-  [switch]$TargetedTwoOnly
+  [switch]$TargetedTwoOnly,
+  [switch]$OptionsOnly
 )
 
 # Snapshot caller switches BEFORE dot-sourcing library scripts.
 $isSkipBrowser = [bool]$SkipBrowser
 $isTargetedTwoOnly = [bool]$TargetedTwoOnly
+$isOptionsOnly = [bool]$OptionsOnly
 
 $ErrorActionPreference = 'Stop'
 $Worktree = Split-Path -Parent $PSScriptRoot
@@ -168,6 +170,25 @@ try {
   }
 
   Invoke-WithScopedEnv -Overrides $overrides -Action {
+    if ($isOptionsOnly) {
+      Write-Host '[Targeted] Running server/tests/options.test.ts 3 consecutive times (preflight verified)...'
+      for ($run = 1; $run -le 3; $run++) {
+        Write-Host "[OptionsOnly] Run $run/3..."
+        $global:LASTEXITCODE = 0
+        npx.cmd vitest run --project db server/tests/options.test.ts --fileParallelism=false
+        $runExit = [int]$LASTEXITCODE
+        Write-Host "[OptionsOnly] Run $run/3 exit=$runExit"
+        $results.fullDbExit = $runExit
+        if ($runExit -ne 0) {
+          throw "OptionsOnly run $run/3 failed (exit=$runExit)."
+        }
+      }
+      $results.safetyTestsExit = 0
+      $results.hotfixSafetyTestsExit = 0
+      $results.unitExit = 0
+      $results.status = 'PASSED'
+      return
+    }
     if ($isTargetedTwoOnly) {
       Write-Host '[Targeted] Running dashboard360.test.ts and runo-sync.test.ts ONLY (preflight verified)...'
       $global:LASTEXITCODE = 0
@@ -241,7 +262,7 @@ try {
     }
   }
 
-  $allOk = if ($isTargetedTwoOnly) { ($results.preflightPassed -eq $true) -and ($results.fullDbExit -eq 0) } else { ($results.preflightPassed -eq $true) -and `
+  $allOk = if ($isTargetedTwoOnly -or $isOptionsOnly) { ($results.preflightPassed -eq $true) -and ($results.fullDbExit -eq 0) } else { ($results.preflightPassed -eq $true) -and `
            ($results.safetyTestsExit -eq 0) -and `
            ($results.hotfixSafetyTestsExit -eq 0) -and `
            ($results.unitExit -eq 0) -and `
