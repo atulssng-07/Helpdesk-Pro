@@ -25,6 +25,7 @@ import {
   processDeliveryOutbox,
 } from '../src/escalations/notifications.service.js';
 import { runEscalationTick } from '../src/escalations/scheduler.js';
+import { changeStatus } from '../src/tickets/tickets.service.js';
 import { TEST_DATABASE_URL } from './test-db.js';
 import { db, loggedIn, makeContact, makeCustomer, makeUser, pool, testApp, ZONE } from './helpers.js';
 
@@ -243,5 +244,186 @@ describe('Escalation Hierarchy V2 — DB, scheduler, outbox & RBAC', () => {
     expect(outDetail.status).toBe(403);
     const outAdv = await outAgent.post(`/api/escalations/${f.escalationId}/hierarchy-v2/advance`);
     expect(outAdv.status).toBe(403);
+  });
+
+  it('propagates source ticket resolution at Levels 1, 2, and 3 via changeStatus() and delivers Director completion notifications', async () => {
+    const f = await seedHierarchyV2Fixture();
+    const adminAccess = await loadAccess(db, f.admin);
+    const ctx = { userId: f.admin.id, access: adminAccess, timezone: 'Asia/Kolkata' };
+    const slaPolicyRow = (await pool.query<{ id: string }>(`select id from sla_policies limit 1`)).rows[0]!;
+    const catRow = (await pool.query<{ id: string }>(`select id from ticket_categories where parent_id is null limit 1`)).rows[0]!;
+    const subRow = (await pool.query<{ id: string }>(`select id from ticket_categories where parent_id is not null limit 1`)).rows[0]!;
+    const siteRow = (await pool.query<{ id: string; customer_id: string }>(`select id, customer_id from sites limit 1`)).rows[0]!;
+    const contactRow = (await pool.query<{ id: string }>(`select id from contacts limit 1`)).rows[0]!;
+
+    const levelsToVerify = [
+      { level: 1 as const, suffix: 'L1', advanceAt: null, resolveAt: new Date('2027-01-04T06:00:00Z') },
+      { level: 2 as const, suffix: 'L2', advanceAt: new Date('2027-01-05T04:05:00Z'), resolveAt: new Date('2027-01-05T06:00:00Z') },
+      { level: 3 as const, suffix: 'L3', advanceAt: new Date('2027-01-06T04:05:00Z'), resolveAt: new Date('2027-01-06T06:00:00Z') },
+    ];
+
+    for (const item of levelsToVerify) {
+      const tRow = (
+        await pool.query<{ id: string }>(
+          `insert into tickets (ticket_no, source, customer_id, site_id, contact_id, category_id, subcategory_id, subject, description, coverage, priority, sla_policy_id, response_due_at, resolution_due_at, charge_type, status, created_at)
+           values ($1, 'Phone', $2, $3, $4, $5, $6, 'Resolve Test', 'V2 ticket resolve test', 'AMC', 'P1', $7, now() - interval '2 hour', now() - interval '1 hour', 'Free (AMC)', 'New', now() - interval '3 hour')
+           returning id`,
+          [`WO-V2-${item.suffix}`, siteRow.customer_id, siteRow.id, contactRow.id, catRow.id, subRow.id, slaPolicyRow.id],
+        )
+      ).rows[0]!;
+
+      const [escRow] = await db
+        .insert(escalations)
+        .values({
+          escalationNo: `ESC-RES-${item.suffix}`,
+          ruleId: f.ruleId,
+          sourceType: 'ticket',
+          ticketId: Number(tRow.id),
+          customerId: Number(siteRow.customer_id),
+          assignedUserId: f.coordinator.id,
+          coordinatorUserId: f.coordinator.id,
+          triggerType: 'resolution_sla_breached',
+          level: 'L1',
+          directManagement: false,
+          status: 'OPEN',
+          reason: `Level ${item.level} resolve test`,
+          occurrenceKey: `v2-res-${item.suffix}`,
+          breachedAt: new Date('2027-01-04T04:00:00Z'),
+        })
+        .returning();
+
+      await initHierarchyV2(db, {
+        escalationId: escRow!.id,
+        coordinatorUserId: f.coordinator.id,
+        managerUserId: f.manager.id,
+        directorUserIds: [f.director.id],
+        channels: ['in_app'],
+        now: new Date('2027-01-04T04:00:00Z'),
+      });
+      if (item.advanceAt) {
+        await advanceEscalationHierarchyV2(db, escRow!.id, { now: item.advanceAt });
+      }
+
+      // Resolve actual source ticket via tickets.service.ts changeStatus()
+      await changeStatus(
+        db,
+        Number(tRow.id),
+        { status: 'Resolved', resolutionType: 'Fixed remotely', resolutionNotes: `Resolved at hierarchy level ${item.level}.` },
+        { ...ctx, now: item.resolveAt },
+      );
+
+      const [afterEsc] = await db.select().from(escalations).where(eq(escalations.id, escRow!.id)).limit(1);
+      const v2 = (afterEsc?.contextSnapshot as { hierarchyV2?: { resolutionLevel: number; resolvedByUserId: number; lastDirectorEvent: string; resolutionDurationMinutes: number } })?.hierarchyV2;
+      expect(v2?.resolutionLevel).toBe(item.level);
+      expect(v2?.resolvedByUserId).toBe(f.admin.id);
+      expect(v2?.lastDirectorEvent).toBe('resolved');
+      expect(v2?.resolutionDurationMinutes).toBeGreaterThan(0);
+
+      // Process real in-app outbox (external email disabled) and verify Director received resolved event
+      await processDeliveryOutbox(db, pool, { workerEnabled: true, inAppEnabled: true, externalEnabled: false, now: item.resolveAt });
+      const resolvedDels = await db.select().from(escalationDeliveries).where(eq(escalationDeliveries.escalationId, escRow!.id));
+      const resolvedEvent = resolvedDels.find((d) => (d.payloadSnapshot as { event?: string })?.event === 'resolved');
+      expect(resolvedEvent?.status).toBe('SENT');
+    }
+  });
+
+  it('propagates source ticket cancellation and reopening via changeStatus() without duplicate notifications', async () => {
+    const f = await seedHierarchyV2Fixture();
+    const adminAccess = await loadAccess(db, f.admin);
+    const ctx = { userId: f.admin.id, access: adminAccess, timezone: 'Asia/Kolkata' };
+
+    await initHierarchyV2(db, {
+      escalationId: f.escalationId,
+      coordinatorUserId: f.coordinator.id,
+      managerUserId: f.manager.id,
+      directorUserIds: [f.director.id],
+      channels: ['in_app'],
+      now: new Date('2027-01-04T04:00:00Z'),
+    });
+
+    // Resolve then reopen the SAME ticket via changeStatus()
+    await changeStatus(
+      db,
+      f.ticketId,
+      { status: 'Resolved', resolutionType: 'Fixed remotely', resolutionNotes: 'Initial remote fix applied.' },
+      { ...ctx, now: new Date('2027-01-04T06:00:00Z') },
+    );
+    await changeStatus(
+      db,
+      f.ticketId,
+      { status: 'In Progress', note: 'Customer reported issue returned after restart.' },
+      { ...ctx, now: new Date('2027-01-04T08:00:00Z') },
+    );
+
+    const [reopenedEsc] = await db.select().from(escalations).where(eq(escalations.id, f.escalationId)).limit(1);
+    const v2Reopened = (reopenedEsc?.contextSnapshot as { hierarchyV2?: { resolutionLevel: number | null; lastDirectorEvent: string } })?.hierarchyV2;
+    expect(v2Reopened?.resolutionLevel).toBeNull();
+    expect(v2Reopened?.lastDirectorEvent).toBe('reopened');
+
+    // Reopening resumes working-day progression on Day 2
+    const tickRes = await processHierarchyV2Tick(db, { enabled: true, now: new Date('2027-01-05T04:05:00Z') });
+    expect(tickRes.progressed).toBe(1);
+
+    // Now test cancellation on a fresh ticket: cancels escalation V2 state and stops progression
+    const slaPolicyRow = (await pool.query<{ id: string }>(`select id from sla_policies limit 1`)).rows[0]!;
+    const catRow = (await pool.query<{ id: string }>(`select id from ticket_categories where parent_id is null limit 1`)).rows[0]!;
+    const subRow = (await pool.query<{ id: string }>(`select id from ticket_categories where parent_id is not null limit 1`)).rows[0]!;
+    const siteRow = (await pool.query<{ id: string; customer_id: string }>(`select id, customer_id from sites limit 1`)).rows[0]!;
+    const contactRow = (await pool.query<{ id: string }>(`select id from contacts limit 1`)).rows[0]!;
+    const cancelTicket = (
+      await pool.query<{ id: string }>(
+        `insert into tickets (ticket_no, source, customer_id, site_id, contact_id, category_id, subcategory_id, subject, description, coverage, priority, sla_policy_id, response_due_at, resolution_due_at, charge_type, status, created_at)
+         values ('WO-V2-CANC', 'Phone', $1, $2, $3, $4, $5, 'Cancel Test', 'V2 ticket cancel test', 'AMC', 'P1', $6, now() - interval '2 hour', now() - interval '1 hour', 'Free (AMC)', 'New', now() - interval '3 hour')
+         returning id`,
+        [siteRow.customer_id, siteRow.id, contactRow.id, catRow.id, subRow.id, slaPolicyRow.id],
+      )
+    ).rows[0]!;
+    const [cancelEsc] = await db
+      .insert(escalations)
+      .values({
+        escalationNo: 'ESC-V2-CANC',
+        ruleId: f.ruleId,
+        sourceType: 'ticket',
+        ticketId: Number(cancelTicket.id),
+        customerId: Number(siteRow.customer_id),
+        assignedUserId: f.coordinator.id,
+        coordinatorUserId: f.coordinator.id,
+        triggerType: 'resolution_sla_breached',
+        level: 'L1',
+        directManagement: false,
+        status: 'OPEN',
+        reason: 'Cancellation test',
+        occurrenceKey: 'v2-cancel-occ',
+        breachedAt: new Date('2027-01-04T04:00:00Z'),
+      })
+      .returning();
+
+    await initHierarchyV2(db, {
+      escalationId: cancelEsc!.id,
+      coordinatorUserId: f.coordinator.id,
+      managerUserId: f.manager.id,
+      directorUserIds: [f.director.id],
+      channels: ['in_app'],
+      now: new Date('2027-01-04T04:00:00Z'),
+    });
+
+    await changeStatus(
+      db,
+      Number(cancelTicket.id),
+      { status: 'Cancelled', note: 'Duplicate work order logged by mistake.' },
+      { ...ctx, now: new Date('2027-01-04T07:00:00Z') },
+    );
+
+    const [afterCancel] = await db.select().from(escalations).where(eq(escalations.id, cancelEsc!.id)).limit(1);
+    const v2Cancel = (afterCancel?.contextSnapshot as { hierarchyV2?: { lastDirectorEvent: string; nextEscalationAt: string | null } })?.hierarchyV2;
+    expect(v2Cancel?.lastDirectorEvent).toBe('cancelled');
+    expect(v2Cancel?.nextEscalationAt).toBeNull();
+
+    const cancelDels = await db.select().from(escalationDeliveries).where(eq(escalationDeliveries.escalationId, cancelEsc!.id));
+    const staleEntry = cancelDels.find((d) => (d.payloadSnapshot as { event?: string })?.event === 'entered_level_1');
+    expect(staleEntry?.status).toBe('SKIPPED');
+
+    const dedupeKeys = cancelDels.map((d) => d.dedupeKey);
+    expect(new Set(dedupeKeys).size).toBe(dedupeKeys.length);
   });
 });
