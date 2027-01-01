@@ -2,8 +2,8 @@
 # Runs purely offline with zero database connections.
 
 $ErrorActionPreference = 'Stop'
-$Worktree = 'C:\projects\helpdesk-pro.worktrees\hotfix-runo-lystloc'
-. "$Worktree\scripts\run-hotfix-targeted-tests.ps1" -LibraryOnly
+$Worktree = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'run-hotfix-targeted-tests.ps1') -LibraryOnly
 
 $passed = 0
 $failed = 0

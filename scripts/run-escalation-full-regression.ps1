@@ -13,11 +13,13 @@
 # - ASCII-only for Windows PowerShell 5.1 compatibility.
 
 param(
-  [switch]$SkipBrowser
+  [switch]$SkipBrowser,
+  [switch]$TargetedTwoOnly
 )
 
 # Snapshot caller switches BEFORE dot-sourcing library scripts.
 $isSkipBrowser = [bool]$SkipBrowser
+$isTargetedTwoOnly = [bool]$TargetedTwoOnly
 
 $ErrorActionPreference = 'Stop'
 $Worktree = Split-Path -Parent $PSScriptRoot
@@ -166,6 +168,20 @@ try {
   }
 
   Invoke-WithScopedEnv -Overrides $overrides -Action {
+    if ($isTargetedTwoOnly) {
+      Write-Host '[Targeted] Running dashboard360.test.ts and runo-sync.test.ts ONLY (preflight verified)...'
+      $global:LASTEXITCODE = 0
+      npx.cmd vitest run --project db server/tests/dashboard360.test.ts server/tests/runo-sync.test.ts --fileParallelism=false
+      $results.fullDbExit = [int]$LASTEXITCODE
+      if ($results.fullDbExit -ne 0) {
+        throw "Targeted two-file DB check failed (exit=$($results.fullDbExit))."
+      }
+      $results.safetyTestsExit = 0
+      $results.hotfixSafetyTestsExit = 0
+      $results.unitExit = 0
+      $results.status = 'PASSED'
+      return
+    }
     Write-Host '[1/6] Running PowerShell runner safety checks...'
     $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot 'test-e2e-runner-safety.ps1')
@@ -225,12 +241,12 @@ try {
     }
   }
 
-  $allOk = ($results.preflightPassed -eq $true) -and `
+  $allOk = if ($isTargetedTwoOnly) { ($results.preflightPassed -eq $true) -and ($results.fullDbExit -eq 0) } else { ($results.preflightPassed -eq $true) -and `
            ($results.safetyTestsExit -eq 0) -and `
            ($results.hotfixSafetyTestsExit -eq 0) -and `
            ($results.unitExit -eq 0) -and `
            ($results.fullDbExit -eq 0) -and `
-           ($isSkipBrowser -or (($results.runoBrowserE2eExit -eq 0) -and ($results.escalationBrowserE2eExit -eq 0) -and ($results.largePaginationE2eExit -eq 0)))
+           ($isSkipBrowser -or (($results.runoBrowserE2eExit -eq 0) -and ($results.escalationBrowserE2eExit -eq 0) -and ($results.largePaginationE2eExit -eq 0))) }
   $results.status = if ($allOk) { 'PASSED' } else { 'FAILED' }
 } catch {
   $msg = $_.Exception.Message

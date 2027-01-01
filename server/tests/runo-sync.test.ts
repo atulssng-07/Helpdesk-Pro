@@ -132,13 +132,30 @@ describe('Runo fixture synchronization on isolated PostgreSQL', () => {
 });
 
 describe('Shared company-wide PostgreSQL request budget', () => {
-  it('atomically enforces a burst window across instances', async () => {
-    const a = new SharedRunoBudget(pool, 'fixture-account', 100, 5, 2);
-    const b = new SharedRunoBudget(pool, 'fixture-account', 100, 5, 2);
-    const outcomes = await Promise.allSettled([a.acquire(), b.acquire(), a.acquire()]);
-    expect(outcomes.filter((x) => x.status === 'fulfilled')).toHaveLength(2);
-    expect(outcomes.filter((x) => x.status === 'rejected')).toHaveLength(1);
-    expect((await pool.query('select count(*)::int as count from runo_api_reservations')).rows[0]?.count).toBe(2);
+  it('atomically enforces a burst window across instances (fail-fast when retries=0, bounded wait by default)', async () => {
+    // 1. With maxBurstRetries=0, the 3rd concurrent request MUST reject immediately.
+    const a0 = new SharedRunoBudget(pool, 'fixture-account-fast', 100, 5, 2, { maxBurstRetries: 0 });
+    const b0 = new SharedRunoBudget(pool, 'fixture-account-fast', 100, 5, 2, { maxBurstRetries: 0 });
+    const fastOutcomes = await Promise.allSettled([a0.acquire(), b0.acquire(), a0.acquire()]);
+    expect(fastOutcomes.filter((x) => x.status === 'fulfilled')).toHaveLength(2);
+    expect(fastOutcomes.filter((x) => x.status === 'rejected')).toHaveLength(1);
+    expect((await pool.query(`select count(*)::int as count from runo_api_reservations where account_key='fixture-account-fast'`)).rows[0]?.count).toBe(2);
+
+    // 2. With default bounded wait, the 3rd request MUST wait for the 10-second burst window and never exceed burstLimit=2.
+    const a = new SharedRunoBudget(pool, 'fixture-account-wait', 100, 5, 2);
+    const b = new SharedRunoBudget(pool, 'fixture-account-wait', 100, 5, 2);
+    const startMs = Date.now();
+    const waitOutcomes = await Promise.allSettled([a.acquire(), b.acquire(), a.acquire()]);
+    const elapsedMs = Date.now() - startMs;
+    expect(waitOutcomes.filter((x) => x.status === 'fulfilled')).toHaveLength(3);
+    expect(elapsedMs).toBeGreaterThanOrEqual(9_500);
+    const rows = (await pool.query(`select reserved_at from runo_api_reservations where account_key='fixture-account-wait' order by reserved_at asc`)).rows as { reserved_at: Date }[];
+    expect(rows).toHaveLength(3);
+    for (let i = 0; i < rows.length; i++) {
+      const t0 = new Date(rows[i]!.reserved_at).getTime();
+      const inWindow = rows.filter((x) => { const t = new Date(x.reserved_at).getTime(); return t >= t0 && t < t0 + 10_000; }).length;
+      expect(inWindow).toBeLessThanOrEqual(2);
+    }
   });
 
   it('reserves daily headroom and shares 429 cooldown', async () => {
