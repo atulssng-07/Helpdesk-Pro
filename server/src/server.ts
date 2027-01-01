@@ -205,7 +205,7 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
 // Lystloc API: live positions every N min (capability-guarded with backoff), today's attendance every 5 min, customers daily
-if (config.env !== 'test' && config.lystloc.apiKey) {
+if (config.env !== 'test' && config.lystloc.schedulerEnabled && config.lystloc.apiKey) {
   let liveBusy = false;
   let lastLive = 0;
   const liveGuard = createLystlocLiveSchedulerGuard();

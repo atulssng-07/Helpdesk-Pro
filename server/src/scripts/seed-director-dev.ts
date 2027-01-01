@@ -242,7 +242,60 @@ async function main() {
       `);
     }
 
-    console.log('Seeded synthetic Phase 1 fixtures cleanly into helpdesk_director_dev.');
+    // Phase 2 — Rich representative Runo call history + auditable attributions (40 calls across last 30 days)
+    const p2Count = await pool.query<{ n: number }>(`select count(*)::int as n from runo_call_logs where external_call_id like 'SYN-P2-%'`);
+    if (p2Count.rows[0]!.n === 0) {
+      const dirs = ['incoming', 'outgoing', 'missed'] as const;
+      const statuses = ['answered', 'connected', null, 'missed', 'no_answer'] as const;
+      const entitlements = ['chargeable', 'amc', 'warranty', 'complimentary', 'unclassified'] as const;
+      const billing = ['not_invoiced', 'unknown', 'invoiced', 'partially_paid', 'paid'] as const;
+      const disps = ['new_sales_enquiry', 'existing_customer_support', 'service_complaint', 'amc_enquiry', 'warranty_enquiry', 'quotation_followup', 'unclassified'] as const;
+      for (let i = 1; i <= 40; i++) {
+        const daysAgo = (i % 28) + 1;
+        const hour = 9 + (i % 10);
+        const dir = dirs[i % dirs.length]!;
+        const st = dir === 'missed' ? 'missed' : statuses[i % statuses.length]!;
+        const isMatched = i % 3 !== 0;
+        const isAmbig = i % 7 === 0;
+        const matchStatus = isAmbig ? 'ambiguous' : isMatched ? 'matched' : 'unmatched';
+        const phone = i % 5 === 0 ? '9820000001' : `98200${String(10000 + i)}`;
+        const dur = dir === 'missed' ? 0 : 45 + (i * 17) % 360;
+        const rUid = i % 2 === 0 ? 'r-eng-1' : 'r-eng-2';
+        const eId = i % 2 === 0 ? eng1Id : eng2Id;
+        const cId = isMatched && !isAmbig ? (i % 2 === 0 ? c1 : c2) : null;
+        const ins = await pool.query<{ id: number }>(`
+          insert into runo_call_logs (
+            external_call_id, source_date, process_name, runo_user_id, phone_number, normalized_phone,
+            contact_match_status, started_at, duration_seconds, direction, source_status, customer_id, engineer_id
+          ) values (
+            $1, current_date - $2::int, 'all', $3, $4, $4, $5,
+            (current_date - $2::int)::timestamp + ($6::int || ' hours')::interval,
+            $7, $8, $9, $10, $11
+          ) returning id
+        `, [`SYN-P2-${String(i).padStart(3, '0')}`, daysAgo, rUid, phone, matchStatus, hour, dur, dir, st, cId, eId]);
+        const callId = ins.rows[0]!.id;
+        if (i <= 24) {
+          const disp = disps[i % disps.length]!;
+          const isQual = disp === 'new_sales_enquiry' || disp === 'amc_enquiry';
+          const oppKey = isQual ? `SYN-OPP-${String(Math.ceil(i / 4)).padStart(2, '0')}` : null;
+          const cbStatus = dir === 'missed' ? (i % 3 === 0 ? 'completed' : i % 3 === 1 ? 'overdue' : 'pending') : 'not_required';
+          await pool.query(`
+            insert into director_call_attributions (
+              call_id, disposition, opportunity_key, is_qualified_enquiry,
+              service_entitlement, billing_status, linked_ticket_id,
+              callback_status, callback_due_at, callback_completed_at, owner_user_id, reviewed_by, reviewed_at
+            ) values (
+              $1, $2, $3, $4, $5, $6, $7, $8::text,
+              case when $8::text = 'overdue' then now() - interval '1 day' when $8::text = 'pending' then now() + interval '4 hours' else null end,
+              case when $8::text = 'completed' then now() - interval '2 hours' else null end,
+              $9, $9, now()
+            )
+          `, [callId, disp, oppKey, isQual, entitlements[i % entitlements.length], billing[i % billing.length], isQual && tId ? tId : null, cbStatus, directorId]);
+        }
+      }
+    }
+
+    console.log('Seeded synthetic Phase 1 & Phase 2 fixtures cleanly into helpdesk_director_dev.');
     console.log('Staging accounts created: director.stage, manager.stage, coord.stage, eng1.stage, eng2.stage');
   } finally {
     await pool.end();

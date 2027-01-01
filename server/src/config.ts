@@ -64,6 +64,7 @@ const schema = z.object({
   GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: z.string().default(''),
   LOCATION_API_KEY: z.string().default(''), // Lystloc → HelpDesk Pro location push (blank = off)
   // Lystloc's own API (site-visit check-ins); key from Lystloc, server only
+  LYSTLOC_SCHEDULER_ENABLED: bool(true),
   LYSTLOC_API_BASE: z.string().default('https://api.lystloc.com'),
   LYSTLOC_API_KEY: z.string().default(''),
   // If Lystloc gives a separate key for these APIs (blank = use LYSTLOC_API_KEY)
@@ -137,7 +138,7 @@ export type Config = {
   erpnext: ErpnextSettings;
   mail: { host: string; port: number; secure: boolean; user: string; pass: string; from: string[]; graph: { tenantId: string; clientId: string; clientSecret: string } | null };
   tiles: { url: string; attribution: string; maxZoom: number };
-  lystloc: { base: string; apiKey: string; timezone: string; liveApiKey: string; customerApiKey: string };
+  lystloc: { schedulerEnabled: boolean; base: string; apiKey: string; timezone: string; liveApiKey: string; customerApiKey: string };
   runo: { enabled: boolean; base: string; apiKey: string; timeoutSeconds: number; accountKey: string; dailyBudget: number; quotaHeadroom: number; burstBudget: number; historyStartDate: string; overlapDays: number; syncIntervalMinutes: number; autoSync: boolean };
   escalation: {
     engineEnabled: boolean;
@@ -199,7 +200,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       from: [e.MAIL_FROM.trim() || e.SMTP_USER.trim(), ...e.MAIL_FROM_EXTRA.split(',').map((x) => x.trim())].filter(Boolean).filter((x, i, a) => a.indexOf(x) === i),
     },
     tiles: { url: e.MAP_TILE_URL.trim(), attribution: e.MAP_TILE_ATTRIBUTION, maxZoom: e.MAP_TILE_MAX_ZOOM },
-    lystloc: { base: e.LYSTLOC_API_BASE.trim(), apiKey: e.LYSTLOC_API_KEY.trim(), timezone: e.APP_TIMEZONE, liveApiKey: e.LYSTLOC_LIVE_API_KEY.trim() || e.LYSTLOC_API_KEY.trim(), customerApiKey: e.LYSTLOC_CUSTOMER_API_KEY.trim() || e.LYSTLOC_API_KEY.trim() },
+    lystloc: { schedulerEnabled: e.LYSTLOC_SCHEDULER_ENABLED, base: e.LYSTLOC_API_BASE.trim(), apiKey: e.LYSTLOC_API_KEY.trim(), timezone: e.APP_TIMEZONE, liveApiKey: e.LYSTLOC_LIVE_API_KEY.trim() || e.LYSTLOC_API_KEY.trim(), customerApiKey: e.LYSTLOC_CUSTOMER_API_KEY.trim() || e.LYSTLOC_API_KEY.trim() },
     runo: { enabled: e.RUNO_ENABLED, base: e.RUNO_API_BASE.replace(/\/+$/, ''), apiKey: e.RUNO_API_KEY, timeoutSeconds: Math.max(1, Math.min(e.RUNO_TIMEOUT_SECONDS, 120)), accountKey: e.RUNO_ACCOUNT_KEY.trim(), dailyBudget: Math.max(0, Math.min(e.RUNO_DAILY_REQUEST_BUDGET, 5000)), quotaHeadroom: Math.max(0, Math.min(e.RUNO_QUOTA_HEADROOM, 5000)), burstBudget: Math.max(1, Math.min(e.RUNO_BURST_REQUEST_BUDGET, 10)), historyStartDate: e.RUNO_HISTORY_START_DATE, overlapDays: Math.max(0, Math.min(e.RUNO_SYNC_OVERLAP_DAYS, 30)), syncIntervalMinutes: Math.max(1, Math.min(e.RUNO_SYNC_INTERVAL_MINUTES, 1440)), autoSync: e.RUNO_AUTO_SYNC },
     escalation: {
       engineEnabled: e.ESCALATION_ENGINE_ENABLED,

@@ -1428,6 +1428,74 @@ export const runoApiReservations = pgTable('runo_api_reservations', {
   reservedAt: timestamp('reserved_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [index('runo_api_reservations_window_idx').on(t.accountKey, t.reservedAt)]);
 
+// ---- Director Phase 2: Auditable Runo Call Attribution & Outcomes -------------------------
+
+export const CALL_DISPOSITIONS = [
+  'new_sales_enquiry',
+  'existing_customer_support',
+  'service_complaint',
+  'amc_enquiry',
+  'warranty_enquiry',
+  'quotation_followup',
+  'payment_followup',
+  'general_followup',
+  'no_answer',
+  'wrong_number',
+  'other',
+  'unclassified',
+] as const;
+export type CallDisposition = (typeof CALL_DISPOSITIONS)[number];
+
+export const SERVICE_ENTITLEMENTS = ['chargeable', 'amc', 'warranty', 'complimentary', 'unclassified'] as const;
+export type ServiceEntitlement = (typeof SERVICE_ENTITLEMENTS)[number];
+
+export const CALL_BILLING_STATUSES = ['not_invoiced', 'invoiced', 'outstanding', 'partially_paid', 'paid', 'unknown'] as const;
+export type CallBillingStatus = (typeof CALL_BILLING_STATUSES)[number];
+
+export const CALLBACK_STATUSES = ['not_required', 'pending', 'attempted', 'completed', 'overdue'] as const;
+export type CallbackStatus = (typeof CALLBACK_STATUSES)[number];
+
+export const directorCallAttributions = pgTable('director_call_attributions', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  callId: bigint('call_id', { mode: 'number' }).notNull().unique().references(() => runoCallLogs.id, { onDelete: 'cascade' }),
+  disposition: varchar('disposition', { length: 40 }).$type<CallDisposition>().notNull().default('unclassified'),
+  opportunityKey: varchar('opportunity_key', { length: 80 }),
+  isQualifiedEnquiry: boolean('is_qualified_enquiry').notNull().default(false),
+  serviceEntitlement: varchar('service_entitlement', { length: 24 }).$type<ServiceEntitlement>().notNull().default('unclassified'),
+  billingStatus: varchar('billing_status', { length: 24 }).$type<CallBillingStatus>().notNull().default('unknown'),
+  linkedTicketId: bigint('linked_ticket_id', { mode: 'number' }).references(() => tickets.id, { onDelete: 'set null' }),
+  customerId: bigint('customer_id', { mode: 'number' }).references(() => customers.id, { onDelete: 'set null' }),
+  contactId: bigint('contact_id', { mode: 'number' }).references(() => contacts.id, { onDelete: 'set null' }),
+  callbackStatus: varchar('callback_status', { length: 24 }).$type<CallbackStatus>().notNull().default('not_required'),
+  callbackDueAt: timestamp('callback_due_at', { withTimezone: true }),
+  callbackCompletedAt: timestamp('callback_completed_at', { withTimezone: true }),
+  callbackCallId: bigint('callback_call_id', { mode: 'number' }).references(() => runoCallLogs.id, { onDelete: 'set null' }),
+  ownerUserId: integer('owner_user_id').references(() => users.id, { onDelete: 'set null' }),
+  notes: text('notes').notNull().default(''),
+  reviewedBy: integer('reviewed_by').references(() => users.id, { onDelete: 'set null' }),
+  reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  ...timestamps,
+}, (t) => [
+  index('director_call_attr_disp_idx').on(t.disposition, t.callbackStatus),
+  index('director_call_attr_opp_idx').on(t.opportunityKey),
+  index('director_call_attr_owner_idx').on(t.ownerUserId),
+  index('director_call_attr_ticket_idx').on(t.linkedTicketId),
+]);
+
+export const directorCallAttributionAudit = pgTable('director_call_attribution_audit', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  attributionId: bigint('attribution_id', { mode: 'number' }).notNull().references(() => directorCallAttributions.id, { onDelete: 'cascade' }),
+  callId: bigint('call_id', { mode: 'number' }).notNull().references(() => runoCallLogs.id, { onDelete: 'cascade' }),
+  actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 40 }).notNull(),
+  reason: text('reason').notNull().default(''),
+  beforeJson: jsonb('before_json'),
+  afterJson: jsonb('after_json').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index('director_call_attr_audit_call_idx').on(t.callId, t.createdAt),
+]);
+
 /** Manual, reviewed cross-reference; never a second employee master. */
 export const runoUserMappings = pgTable('runo_user_mappings', {
   runoUserId: varchar('runo_user_id', { length: 140 }).primaryKey(),

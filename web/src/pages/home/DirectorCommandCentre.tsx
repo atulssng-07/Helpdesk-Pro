@@ -8,6 +8,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { api, ApiError, todayIST } from '../../api';
 import { BarList, Card } from '../Home';
+import { RunoIntelligencePanel } from './RunoIntelligencePanel';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -583,6 +584,14 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
               </div>
             </section>
           </div>
+          {/* Phase 2 — Runo Business Intelligence & Customer Conversion */}
+          <RunoIntelligencePanel
+            preset={preset}
+            from={from}
+            to={to}
+            engineerId={engineerId}
+            customerId={customerId}
+          />
         </>
       )}
     </div>
