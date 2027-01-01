@@ -4,20 +4,32 @@ import { purgeErrorLogs } from './errors/error-logs.service.js';
 import { captureError, cleanStack } from './errors/capture.js';
 import { assertSessionSecret, loadConfig } from './config.js';
 import { createDatabase, runMigrations } from './db/client.js';
+import { assertCallManagementCompatibility } from './auth/rbac-preflight.js';
 import { deleteOldLocations } from './maps/tracking.service.js';
 import { deleteOldCheckins, syncErpnextCheckins, syncLystlocCheckins } from './performance/checkins.service.js';
 import { getPerfSettings } from './performance/settings.js';
-import { refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
+import { createLystlocLiveSchedulerGuard, refreshAttendance, runGuardedLystlocCustomersSync, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
 import { appSettings } from './db/schema.js';
 import { runWoSync, setWoSyncKick } from './erpnext/wo-sync.js';
 import { startEscalationScheduler, stopEscalationScheduler } from './escalations/scheduler.js';
 import { scheduledDnImport } from './erpnext/dn-assets.js';
+import { createPgAdvisoryLock, createRunoScheduler } from './runo/scheduler.js';
+import { runHistoricalRunoSync } from './runo/historical-sync.js';
+import { ControlledRunoSynchronizer } from './runo/manual-sync.js';
+import { createLiveRunoClient } from './runo/transport.js';
+import { SharedRunoBudget } from './runo/budget.js';
+import { assertConnectedLiveBudgetDatabase } from './runo/budget-db.js';
 
 const config = loadConfig();
 assertSessionSecret(config);
 const { db, pool } = createDatabase(config.databaseUrl);
 // Apply new database changes before serving (safe to repeat), so a "git pull + restart" never runs new code on an old database
 await runMigrations(db);
+// Fail-closed preflight: abort server startup (production AND development; skipped only in test)
+// if legacy Service Employee Call Management grants remain only_if_owner=false.
+if (config.env !== 'test') {
+  await assertCallManagementCompatibility(db);
+}
 const app = createApp({ db, pool, config });
 
 const listenHost = process.env.HOST?.trim() || '0.0.0.0';
@@ -87,17 +99,93 @@ if (config.env !== 'test') {
   startEscalationScheduler(db, pool, config);
 }
 
+// Runo background sync scheduler: disabled by default (requires BOTH RUNO_ENABLED=true and RUNO_AUTO_SYNC=true).
+// Verified live: Runo GET /v1/call/logs serves historical data through yesterday (T-1) only.
+if (config.env !== 'test' && config.runo.enabled && config.runo.autoSync) {
+  const startupBudgetUrl = (process.env.RUNO_BUDGET_DATABASE_URL ?? '').trim();
+  if (!startupBudgetUrl) {
+    throw new Error('ABORTED: RUNO_BUDGET_DATABASE_URL is required when RUNO_AUTO_SYNC=true.');
+  }
+  const startupBudgetDb = createDatabase(startupBudgetUrl);
+  try {
+    await assertConnectedLiveBudgetDatabase(startupBudgetDb.pool, startupBudgetUrl);
+    console.log('Runo budget DB preflight: VERIFIED (helpdesk_runo_live_budget, restricted role).');
+  } finally {
+    await startupBudgetDb.pool.end().catch(() => {});
+  }
+}
+
+const runoScheduler =
+  config.env !== 'test' && config.runo.enabled && config.runo.autoSync
+    ? createRunoScheduler({
+        enabled: true,
+        intervalMs: config.runo.syncIntervalMinutes * 60_000,
+        withCrossProcessLock: createPgAdvisoryLock(pool),
+        runOnce: async () => {
+          console.log(`Runo scheduled sync starting: ${new Date().toISOString()}`);
+          const budgetDbUrl = (process.env.RUNO_BUDGET_DATABASE_URL ?? '').trim();
+          if (!budgetDbUrl) {
+            throw new Error('RUNO_BUDGET_DATABASE_URL is required for scheduled Runo synchronization.');
+          }
+          const budgetDb = createDatabase(budgetDbUrl);
+          try {
+            await assertConnectedLiveBudgetDatabase(budgetDb.pool, budgetDbUrl);
+            const budget = new SharedRunoBudget(
+              budgetDb.pool,
+              config.runo.accountKey,
+              config.runo.dailyBudget,
+              config.runo.quotaHeadroom,
+              config.runo.burstBudget,
+            );
+            const client = createLiveRunoClient(config.runo, budget, { authHeaderName: 'Auth-Key', maxAttempts: 2 });
+            const runner = new ControlledRunoSynchronizer(
+              client,
+              { evidence: 'runo-openapi-v1.10.0-callId', keyFor: (c) => c.callId ?? null },
+              pool,
+            );
+            const summary = await runHistoricalRunoSync({
+              enabled: true,
+              pool,
+              runner,
+              timeZone: config.timezone,
+              catchUpDays: Math.max(1, config.runo.overlapDays + 1),
+              reconcileDays: 1,
+            });
+            console.log(
+              `Runo scheduled sync completed: through=${summary.availableThroughDate} synced=${summary.syncedDates.length} skipped=${summary.skippedCompletedDates.length} pending=${summary.pendingDates.length} imported=${summary.imported} duplicates=${summary.duplicates} rejected=${summary.rejected}`,
+            );
+          } finally {
+            await budgetDb.pool.end().catch(() => {});
+          }
+        },
+        onSkip: (reason) => {
+          console.log(`Runo scheduled sync skipped: reason=${reason}`);
+        },
+        onError: (err) => {
+          console.error('Runo scheduled sync failed:', err instanceof Error ? err.message : err);
+          jobFailed('Runo scheduled sync', 'Call Management', err);
+        },
+      })
+    : null;
+
+if (runoScheduler) {
+  console.log(`Runo scheduler initialized: interval=${config.runo.syncIntervalMinutes} min, autoSync=true`);
+}
+
 const shutdown = () => {
   stopEscalationScheduler();
-  server.close(() => void pool.end().then(() => process.exit(0)));
+  void (runoScheduler?.stop() ?? Promise.resolve()).finally(() => {
+    server.close(() => void pool.end().then(() => process.exit(0)));
+  });
 };
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
-// Lystloc API: live positions every N min (setting), today's attendance every 5 min, customers daily
+// Lystloc API: live positions every N min (capability-guarded with backoff), today's attendance every 5 min, customers daily
 if (config.env !== 'test' && config.lystloc.apiKey) {
   let liveBusy = false;
   let lastLive = 0;
+  const liveGuard = createLystlocLiveSchedulerGuard();
   setInterval(() => {
     if (liveBusy) return;
     liveBusy = true;
@@ -106,7 +194,14 @@ if (config.env !== 'test' && config.lystloc.apiKey) {
         const s = await getPerfSettings(db);
         if (!s.lystlocEnabled || !s.livePollMin || Date.now() - lastLive < s.livePollMin * 60_000 - 5_000) return;
         lastLive = Date.now();
-        await syncLiveTracking(db, config.lystloc);
+        await liveGuard.run(
+          () => syncLiveTracking(db, config.lystloc),
+          (err) => {
+            console.error('Lystloc live tracking entered cooldown:', err instanceof Error ? err.message : err);
+            jobFailed('Lystloc live tracking', 'Live Location', err);
+          },
+          config.lystloc.liveApiKey,
+        );
       } catch (err) {
         console.error('Lystloc live tracking failed:', err instanceof Error ? err.message : err);
         jobFailed('Lystloc live tracking', 'Live Location', err);
@@ -126,7 +221,27 @@ if (config.env !== 'test' && config.lystloc.apiKey) {
   };
   setTimeout(() => void attendance(), 30_000).unref();
   setInterval(() => void attendance(), 5 * 60_000).unref();
-  const customersDaily = () => syncLystlocCustomers(db, config.lystloc).catch((err) => (console.error('Lystloc customers failed:', err instanceof Error ? err.message : err), jobFailed('Lystloc customers', 'Customers', err)));
+  const customersGuard = createLystlocLiveSchedulerGuard({
+    endpoint: 'v1.1/get/customer_details',
+    baseCooldownMs: 24 * 60 * 60_000,
+    maxCooldownMs: 7 * 24 * 60 * 60_000,
+  });
+  const customersDaily = async () => {
+    await customersGuard.run(
+      () =>
+        runGuardedLystlocCustomersSync({
+          getSettings: () => getPerfSettings(db),
+          lystloc: config.lystloc,
+          sync: () => syncLystlocCustomers(db, config.lystloc),
+          onError: (err) => { throw err; },
+        }),
+      (err) => {
+        console.error('Lystloc customers entered cooldown:', err instanceof Error ? err.message : err);
+        jobFailed('Lystloc customers', 'Customers', err);
+      },
+      config.lystloc.customerApiKey,
+    );
+  };
   setTimeout(() => void customersDaily(), 120_000).unref();
   setInterval(() => void customersDaily(), 24 * 60 * 60_000).unref();
 }

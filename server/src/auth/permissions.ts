@@ -55,7 +55,7 @@ export const NOT_YET = { select: 'Coming with User Permissions', amend: 'No amen
 
 /** Document types, the actions that mean something for each, and whether "Only If Creator" applies. */
 export const DOCTYPES = {
-  'Call Management': { actions: ['read', 'write'], owner: false, note: 'Runo telephone-call integration. Read = view authorized calls and summaries. Write = update follow-ups, call notes, and Work Order links for authorized calls.' },
+  'Call Management': { actions: ['read', 'write'], owner: true, note: 'Runo telephone-call integration. Own = only records mapped to the user in Runo user mappings. Unticked = company-wide (all) records including unmapped calls. Write = update follow-ups, call notes, and Work Order links for authorized calls.' },
   Ticket: { actions: ['read', 'create', 'write', 'status', 'cancel', 'close', 'reopen', 'print', 'export', 'report'], owner: true, note: 'Own = logged by or assigned to the user. Write = edit fields, notes, feedback. Change status = the normal moves.' },
   Attachment: { actions: ['create', 'delete'], owner: true, note: 'Own = files the user added. Also needs the right to work on the record the file belongs to.' },
   'Service Call': {

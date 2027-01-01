@@ -6,9 +6,9 @@ import { loadConfig } from '../src/config.js';
 import { RunoClient, RunoError, LocalRunoBudget, type RunoTransport } from '../src/runo/client.js';
 import { callPage, prepareCallBatch, requireStableCallId, runoUsers, validateCallPage } from '../src/runo/contract.js';
 import { classifyCallContact, mappedEmployee, matchContact, normalizeRunoPhone } from '../src/runo/matching.js';
-import { loadMultiDateSnapshots, mergeResumedSnapshotItems } from '../src/runo/snapshots.js';
+import { aggregateSnapshots, loadMultiDateSnapshots, mergeResumedSnapshotItems } from '../src/runo/snapshots.js';
 import { runoStatus } from '../src/runo/status.js';
-import { computeRunoSummary, filterRunoCalls, formatSnapshotRange, type UnifiedRunoCall } from '../../web/src/pages/runo/useRunoCallData.js';
+import { computeRunoSummary, filterRunoCalls, formatSnapshotRange, mergeMixedPagedSlice, mergeRunoSummaries, type UnifiedRunoCall } from '../../web/src/pages/runo/useRunoCallData.js';
 
 const settings = (env: Record<string, string> = {}) => loadConfig({ NODE_ENV: 'test', DATABASE_URL: 'postgres://example:example@localhost/test_test', RUNO_ENABLED: 'true', RUNO_API_KEY: 'fixture-key', ...env }).runo;
 const call = { callId: 'call-1', callerId: 'user-1', calledBy: 'Agent', name: 'Client', customerId: 'remote-1', phoneNumber: '+919876543210', startTime: 1600486640, duration: 132, type: 'outgoing', status: 'Done', tag: null, createdAt: 1600486640 };
@@ -379,5 +379,118 @@ describe('loadMultiDateSnapshots', () => {
     expect(merged.items).toHaveLength(4);
     expect(merged.duplicatesRemoved).toBe(1);
     expect(merged.identityConflicts).toBe(1);
+  });
+
+  it('aggregates multi-employee snapshot durations, deduplicates overlaps, and merges >100-row DB summaries accurately', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'runo-agg-unit-'));
+    try {
+      fs.writeFileSync(path.join(tmp, 'user-1-2026-12-20.json'), JSON.stringify({
+        targetUserId: 1,
+        targetRunoUserId: 'runo-1',
+        date: '2026-12-20',
+        complete: true,
+        capturedAt: '2026-12-20T12:00:00.000Z',
+        items: [
+          { id: 'c1', sourceDate: '2026-12-20', startedAt: '2026-12-20T09:00:00.000Z', durationSeconds: 60, direction: 'incoming', phoneNumber: '+919800000001' },
+          { id: 'c2', sourceDate: '2026-12-20', startedAt: '2026-12-20T10:00:00.000Z', durationSeconds: 0, direction: 'missed', phoneNumber: '+919800000002' },
+          { id: 'db-ov', sourceDate: '2026-12-20', startedAt: '2026-12-20T11:00:00.000Z', durationSeconds: 300, direction: 'outgoing', phoneNumber: '+919800000003' },
+        ],
+      }));
+      fs.writeFileSync(path.join(tmp, 'user-2-2026-12-20.json'), JSON.stringify({
+        targetUserId: 2,
+        targetRunoUserId: 'runo-2',
+        date: '2026-12-20',
+        complete: true,
+        capturedAt: '2026-12-20T12:00:00.000Z',
+        items: [
+          { id: 'c3', sourceDate: '2026-12-20', startedAt: '2026-12-20T12:00:00.000Z', durationSeconds: 180, direction: 'outgoing', phoneNumber: '+919800000004' },
+        ],
+      }));
+      const s1 = loadMultiDateSnapshots({ dir: tmp, userId: 1, runoUserId: 'runo-1', employeeName: 'Emp 1' });
+      const s2 = loadMultiDateSnapshots({ dir: tmp, userId: 2, runoUserId: 'runo-2', employeeName: 'Emp 2' });
+      const agg = aggregateSnapshots([s1, s2], { excludeExternalCallIds: new Set(['db-ov']) });
+      expect(agg.dbOverlapsExcluded).toBe(1);
+      expect(agg.summary).toMatchObject({
+        total: 3,
+        incoming: 1,
+        outgoing: 1,
+        missed: 1,
+        totalDurationSeconds: 240,
+        avgDurationSeconds: 80,
+      });
+
+      const dbSummary = {
+        mapped: true,
+        total: 120,
+        incoming: 40,
+        outgoing: 50,
+        missed: 30,
+        totalDurationSeconds: 5400,
+        avgDurationSeconds: 45,
+        matched: 100,
+        ambiguous: 0,
+        unmatched: 20,
+        followUpsPending: 5,
+        followUpsCompleted: 2,
+        linkedWorkOrders: 1,
+      };
+      const combined = mergeRunoSummaries(dbSummary, agg.summary);
+      expect(combined).toMatchObject({
+        total: 123,
+        incoming: 41,
+        outgoing: 51,
+        missed: 31,
+        totalDurationSeconds: 5640,
+        avgDurationSeconds: 46,
+      });
+
+      // Exact global chronological K-way merge across 125 DB rows + 2 unique snapshot rows (newest & oldest)
+      const baseMs = Date.parse('2026-12-20T12:00:00.000Z');
+      const mk = (externalCallId: string, startedMs: number): UnifiedRunoCall => ({
+        id: 0,
+        externalCallId,
+        sourceDate: '2026-12-20',
+        processName: 'Support',
+        runoUserId: 'runo-1',
+        phoneNumber: '+919800000001',
+        normalizedPhone: '9800000001',
+        contactMatchStatus: 'unmatched',
+        startedAt: new Date(startedMs).toISOString(),
+        durationSeconds: 60,
+        direction: 'incoming',
+        sourceStatus: null,
+        sourceTag: null,
+        customerId: null,
+        customerName: null,
+        contactId: null,
+        contactName: null,
+        engineerId: null,
+        engineerName: null,
+        followUpStatus: 'none',
+        followUpAt: null,
+        note: '',
+        linkedTicketId: null,
+        linkedTicketNo: null,
+        linkedTicketStatus: null,
+      });
+      const dbAll = Array.from({ length: 125 }, (_, i) => mk(`db-${i + 1}`, baseMs - (i + 1) * 60_000));
+      const snapOnly = [
+        mk('snap-newest', baseMs + 60_000),
+        mk('snap-oldest', baseMs - 200 * 60_000),
+      ];
+      const pages = Array.from({ length: 13 }, (_, p) => mergeMixedPagedSlice(dbAll, 0, snapOnly, p * 10, 10));
+      expect(pages.slice(0, 12).every((pg) => pg.length === 10)).toBe(true);
+      expect(pages[12]).toHaveLength(7);
+      const flat = pages.flat();
+      expect(flat).toHaveLength(127);
+      expect(new Set(flat.map((r) => r.externalCallId)).size).toBe(127);
+      expect(flat[0]?.externalCallId).toBe('snap-newest');
+      expect(flat[126]?.externalCallId).toBe('snap-oldest');
+      for (let i = 1; i < flat.length; i++) {
+        expect(Date.parse(flat[i - 1]!.startedAt)).toBeGreaterThanOrEqual(Date.parse(flat[i]!.startedAt));
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

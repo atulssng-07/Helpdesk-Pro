@@ -90,12 +90,20 @@ export type SnapshotMeta = {
   perDate?: SnapshotPerDate[];
 };
 
+export type SnapshotEmployeeOption = {
+  userId: number;
+  name: string;
+  runoUserId: string;
+};
+
 type SnapshotResponse = {
   available: boolean;
   isHistoricalSnapshot: true;
+  employees?: SnapshotEmployeeOption[];
   complete?: boolean;
   incompleteDates?: string[];
   skippedIdentityMismatchFiles?: number;
+  dbOverlapsExcluded?: number;
   date?: string;
   dateFrom?: string;
   dateTo?: string;
@@ -110,11 +118,24 @@ type SnapshotResponse = {
   items?: UnifiedRunoCall[];
 };
 
-export function useRunoCallSource() {
+export type UseRunoCallSourceOptions = {
+  snapshotUserId?: number | null;
+  fromDate?: string;
+  toDate?: string;
+};
+
+export function useRunoCallSource(options?: UseRunoCallSourceOptions) {
+  const snapshotUserId = options?.snapshotUserId ?? null;
+  const fromDate = options?.fromDate ?? '';
+  const toDate = options?.toDate ?? '';
+
   const [source, setSource] = useState<'db' | 'snapshot' | 'empty'>('empty');
   const [summary, setSummary] = useState<UnifiedRunoSummary | null>(null);
   const [allItems, setAllItems] = useState<UnifiedRunoCall[]>([]);
+  const [dbTotal, setDbTotal] = useState(0);
+  const [snapOnlyItems, setSnapOnlyItems] = useState<UnifiedRunoCall[]>([]);
   const [snapshotMeta, setSnapshotMeta] = useState<SnapshotMeta | null>(null);
+  const [snapshotEmployees, setSnapshotEmployees] = useState<SnapshotEmployeeOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -122,22 +143,91 @@ export function useRunoCallSource() {
     let active = true;
     setLoading(true);
     setError('');
+    setAllItems([]);
+    setDbTotal(0);
+    setSnapOnlyItems([]);
+    setSnapshotMeta(null);
+
+    const snapParams = new URLSearchParams();
+    if (snapshotUserId !== null && Number.isInteger(snapshotUserId) && snapshotUserId > 0) {
+      snapParams.set('userId', String(snapshotUserId));
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) snapParams.set('fromDate', fromDate);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) snapParams.set('toDate', toDate);
+    const snapUrl = snapParams.size > 0 ? `/runo/snapshot?${snapParams.toString()}` : '/runo/snapshot';
+
     Promise.all([
       api<UnifiedRunoSummary>('GET', '/runo/summary'),
       api<{ items: UnifiedRunoCall[]; mapped: boolean; total: number }>('GET', '/runo/calls?page=1&pageSize=100'),
     ])
       .then(async ([sumRes, callsRes]) => {
         if (!active) return;
-        if (sumRes.total > 0 || callsRes.items.length > 0) {
+
+        let snap: SnapshotResponse | null = null;
+        try {
+          snap = await api<SnapshotResponse>('GET', snapUrl);
+        } catch (err) {
+          if (!active) return;
+          if (err instanceof ApiError && (err.status === 400 || err.status === 403 || err.status >= 500)) {
+            setError(err.message);
+            setSource('empty');
+            setSummary(sumRes);
+            return;
+          }
+          snap = null;
+        }
+        if (!active) return;
+        if (snap?.employees && snap.employees.length > 0) {
+          setSnapshotEmployees(snap.employees);
+        }
+
+        const hasDbRows = sumRes.total > 0 || callsRes.items.length > 0;
+        const snapItems = snap?.items ?? [];
+        const hasSnapRows = Boolean(snap?.available && snap.summary && snapItems.length > 0);
+        setDbTotal(sumRes.total);
+
+        if (hasDbRows && hasSnapRows) {
+          // Backend GET /runo/snapshot already excludes ALL overlapping external_call_id rows from PostgreSQL,
+          // so sumRes (full SQL aggregate) and snap.summary (full disjoint snapshot aggregate) sum cleanly
+          // even when PostgreSQL contains more than 100 rows.
+          const dbExtIds = new Set(callsRes.items.map((c) => c.externalCallId));
+          const uniqueSnap = snapItems.filter((c) => !dbExtIds.has(c.externalCallId));
+          setSnapOnlyItems(uniqueSnap);
+          if (uniqueSnap.length > 0 && snap!.summary) {
+            const combined = [...callsRes.items, ...uniqueSnap].sort(
+              (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+            );
+            setSource('snapshot');
+            setSnapshotMeta({
+              date: snap!.date ?? '',
+              dateFrom: snap!.dateFrom,
+              dateTo: snap!.dateTo,
+              dates: snap!.dates,
+              fileCount: snap!.fileCount,
+              complete: snap!.complete,
+              incompleteDates: snap!.incompleteDates,
+              skippedIdentityMismatchFiles: snap!.skippedIdentityMismatchFiles,
+              capturedAt: snap!.capturedAt ?? '',
+              employeeName: snap!.employeeName,
+              duplicatesRemoved: (snap!.duplicatesRemoved ?? 0) + (snap!.dbOverlapsExcluded ?? 0),
+              identityConflicts: snap!.identityConflicts,
+              perDate: snap!.perDate,
+            });
+            setSummary(mergeRunoSummaries(sumRes, snap!.summary));
+            setAllItems(combined);
+            return;
+          }
+        }
+
+        if (hasDbRows && snapshotUserId === null) {
           setSource('db');
           setSnapshotMeta(null);
           setSummary(sumRes);
           setAllItems(callsRes.items);
           return;
         }
-        const snap = await api<SnapshotResponse>('GET', '/runo/snapshot').catch(() => null);
-        if (!active) return;
-        if (snap?.available && snap.summary && (snap.items?.length ?? 0) > 0) {
+
+        if (snap?.available && snap.summary) {
           setSource('snapshot');
           setSnapshotMeta({
             date: snap.date ?? '',
@@ -155,7 +245,7 @@ export function useRunoCallSource() {
             perDate: snap.perDate,
           });
           setSummary(snap.summary);
-          setAllItems(snap.items ?? []);
+          setAllItems(snapItems);
         } else {
           setSource('empty');
           setSnapshotMeta(null);
@@ -168,7 +258,7 @@ export function useRunoCallSource() {
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, []);
+  }, [snapshotUserId, fromDate, toDate]);
 
   useEffect(() => load(), [load]);
 
@@ -186,6 +276,9 @@ export function useRunoCallSource() {
     source,
     isSnapshot: source === 'snapshot',
     snapshotMeta,
+    snapshotEmployees,
+    dbTotal,
+    snapOnlyItems,
     summary,
     items: allItems,
     employees,
@@ -244,6 +337,74 @@ export function useSnapshotFollowUps() {
   useEffect(() => load(), [load]);
 
   return { data, loading, error, reload: load };
+}
+
+/**
+ * Combines a full-dataset PostgreSQL summary with a disjoint (overlap-excluded)
+ * historical snapshot summary so KPI totals remain exact even when DB rows > 100.
+ */
+export function mergeRunoSummaries(dbSummary: UnifiedRunoSummary, snapSummary: UnifiedRunoSummary): UnifiedRunoSummary {
+  const total = dbSummary.total + snapSummary.total;
+  const totalDurationSeconds = dbSummary.totalDurationSeconds + snapSummary.totalDurationSeconds;
+  return {
+    mapped: dbSummary.mapped || snapSummary.mapped,
+    total,
+    incoming: dbSummary.incoming + snapSummary.incoming,
+    outgoing: dbSummary.outgoing + snapSummary.outgoing,
+    missed: dbSummary.missed + snapSummary.missed,
+    totalDurationSeconds,
+    avgDurationSeconds: total > 0 ? Math.round(totalDurationSeconds / total) : 0,
+    matched: dbSummary.matched + snapSummary.matched,
+    ambiguous: dbSummary.ambiguous + snapSummary.ambiguous,
+    internal: (dbSummary.internal ?? 0) + (snapSummary.internal ?? 0),
+    unmatched: dbSummary.unmatched + snapSummary.unmatched,
+    followUpsPending: dbSummary.followUpsPending + snapSummary.followUpsPending,
+    followUpsCompleted: dbSummary.followUpsCompleted + snapSummary.followUpsCompleted,
+    linkedWorkOrders: dbSummary.linkedWorkOrders + snapSummary.linkedWorkOrders,
+  };
+}
+
+/**
+ * Exact bounded K-way merge for mixed PostgreSQL + snapshot pagination.
+ * Given a contiguous slice of DB rows starting at `dbStartIndex` (descending by startedAt)
+ * and the disjoint sorted snapshot-only items (descending by startedAt), returns the exact
+ * global page slice `[pageOffset, pageOffset + pageSize)` with zero duplicates or dropped rows.
+ */
+export function mergeMixedPagedSlice(
+  dbWindow: readonly UnifiedRunoCall[],
+  dbStartIndex: number,
+  snapOnly: readonly UnifiedRunoCall[],
+  pageOffset: number,
+  pageSize: number,
+): UnifiedRunoCall[] {
+  const dbExtIds = new Set(dbWindow.map((r) => r.externalCallId));
+  const cleanSnap = snapOnly
+    .filter((s) => !dbExtIds.has(s.externalCallId))
+    .slice()
+    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+  if (cleanSnap.length === 0) {
+    const localStart = Math.max(0, pageOffset - dbStartIndex);
+    return dbWindow.slice(localStart, localStart + pageSize);
+  }
+  const merged: UnifiedRunoCall[] = [];
+  let di = 0;
+  let si = 0;
+  while (di < dbWindow.length && si < cleanSnap.length) {
+    const dt = Date.parse(dbWindow[di]!.startedAt);
+    const st = Date.parse(cleanSnap[si]!.startedAt);
+    if (st >= dt) {
+      merged.push(cleanSnap[si++]!);
+    } else {
+      merged.push(dbWindow[di++]!);
+    }
+  }
+  while (di < dbWindow.length) merged.push(dbWindow[di++]!);
+  while (si < cleanSnap.length) merged.push(cleanSnap[si++]!);
+  // Every snapshot item strictly newer than dbWindow[0] is already counted in `merged`
+  // before `dbWindow[0]`, so dbStartIndex shifts the start of `merged` by `dbStartIndex`.
+  // Wait: if dbStartIndex === 0 (exact full prefix fetched), slice directly at `pageOffset`.
+  const localStart = Math.max(0, pageOffset - dbStartIndex);
+  return merged.slice(localStart, localStart + pageSize);
 }
 
 export function computeRunoSummary(items: UnifiedRunoCall[], mapped: boolean): UnifiedRunoSummary {

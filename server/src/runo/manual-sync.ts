@@ -305,7 +305,7 @@ export class ControlledRunoSynchronizer {
           }
 
           await connection.query(
-            `UPDATE runo_sync_state SET "current_date"=$3, current_page=$4, last_completed_date=$5,
+            `UPDATE runo_sync_state SET "current_date"=$3, current_page=$4, last_completed_date=COALESCE($5, last_completed_date),
              last_success_at=clock_timestamp(), last_error_code=NULL, updated_at=clock_timestamp()
              WHERE process_name=$1 AND lease_token=$2`,
             [processName, token, hasMore ? date : null, hasMore ? page + 1 : null, hasMore ? null : date],

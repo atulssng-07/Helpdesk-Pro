@@ -7,6 +7,7 @@
  *  - Customers (v1.1/get/customer_details) and their contacts (v1.1/get/customer_contact_details).
  * Engineers are matched by Lystloc ID (or ERPNext Employee ID) = Lystloc emp_id.
  */
+import { createHash } from 'node:crypto';
 import { and, asc, eq, ilike, inArray, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../db/client.js';
@@ -148,14 +149,34 @@ export async function refreshAttendance(db: Db, ls: LystlocSettings, fetchFn: Ly
   return { day: d, employees: saved, checkinsAdded: 0 };
 }
 
-/** Attendance board for a day: every active engineer (Absent if nothing came) + unlinked Lystloc staff. */
-export async function attendanceBoard(db: Db, day: string, tz: string, showRaw = false) {
+export type AttendanceScope = { mode: 'all' } | { mode: 'own'; engineerId: number | null };
+
+/** Attendance board for a day: every active engineer (Absent if nothing came) + unlinked Lystloc staff.
+ *  Honors Attendance 'own' scope: restricted viewers see ONLY their linked engineer row (never unlinked staff). */
+export async function attendanceBoard(db: Db, day: string, tz: string, showRaw = false, scope: AttendanceScope = { mode: 'all' }) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw invalid({ date: 'Choose a date.' });
-  const rows = await db.select().from(lystlocAttendance).where(eq(lystlocAttendance.day, day));
+  const today = dayIn(tz, new Date());
+  if (scope.mode === 'own' && !scope.engineerId) {
+    return {
+      day,
+      isToday: day === today,
+      lastSync: null,
+      counts: { present: 0, checkedOut: 0, absent: 0, visits: 0, visitMin: 0 },
+      people: [],
+    };
+  }
+  const rows = await db
+    .select()
+    .from(lystlocAttendance)
+    .where(scope.mode === 'own' ? and(eq(lystlocAttendance.day, day), eq(lystlocAttendance.engineerId, scope.engineerId!)) : eq(lystlocAttendance.day, day));
   const engs = await db
     .select({ id: engineers.id, name: engineers.engineerName, mobile: engineers.mobile, lystloc: engineers.lystlocEmployeeId, erp: engineers.erpnextEmployeeId, status: engineers.status })
     .from(engineers)
-    .where(and(isNull(engineers.deletedAt), ne(engineers.status, 'Left')))
+    .where(
+      scope.mode === 'own'
+        ? and(isNull(engineers.deletedAt), ne(engineers.status, 'Left'), eq(engineers.id, scope.engineerId!))
+        : and(isNull(engineers.deletedAt), ne(engineers.status, 'Left')),
+    )
     .orderBy(asc(engineers.engineerName));
   // Which HelpDesk visit each Lystloc site visit was matched to
   const extIds = rows.flatMap((r) => (r.visits as Visit[]).map((v) => v.externalId));
@@ -169,7 +190,6 @@ export async function attendanceBoard(db: Db, day: string, tz: string, showRaw =
       .where(and(eq(lystlocEvents.source, 'lystloc'), inArray(lystlocEvents.externalId, extIds), isNotNull(lystlocEvents.callId)));
     for (const e of ev) if (e.callId) matched.set(e.ext, { callId: e.callId, callNo: e.callNo, distanceM: e.distanceM, verification: e.verification });
   }
-  const today = dayIn(tz, new Date());
   const now = Date.now();
   const shape = (r: (typeof rows)[number]) => {
     // Today's open items keep running: recompute minutes at read time
@@ -198,7 +218,10 @@ export async function attendanceBoard(db: Db, day: string, tz: string, showRaw =
     const r = byEng.get(e.id);
     return { engineerId: e.id, engineerName: e.name, mobile: e.mobile, linked: !!(e.lystloc || e.erp), ...(r ? shape(r) : { empId: e.lystloc || '', empName: '', status: 'Absent' as const, firstIn: null, lastOut: null, missedCheckout: false, workedMin: 0, visitMin: 0, sessions: [], visits: [], lystlocStatus: '', raw: undefined, syncedAt: null }) };
   });
-  const unlinked = rows.filter((r) => !r.engineerId).map((r) => ({ engineerId: null, engineerName: r.empName || r.empId, mobile: '', linked: false, ...shape(r) }));
+  const unlinked =
+    scope.mode === 'own'
+      ? []
+      : rows.filter((r) => !r.engineerId).map((r) => ({ engineerId: null, engineerName: r.empName || r.empId, mobile: '', linked: false, ...shape(r) }));
   const all = [...list, ...unlinked];
   const lastSync = rows.reduce<Date | null>((m, r) => (!m || r.syncedAt > m ? r.syncedAt : m), null);
   return {
@@ -273,6 +296,7 @@ export async function syncLiveTracking(db: Db, lsIn: LystlocSettings & { liveApi
         .where(and(eq(engineers.id, engineerId), eq(engineers.lastSource, 'Lystloc'), eq(engineers.lastSeenAt, x.lastSeenAt)));
     }
   }
+  notifyLystlocEndpointSuccess('v1.0/get/lt_record');
   return { employees: list.length, moved, unknownEmployeeIds: unknown, ...(perEmployee ? { perEmployee: true } : {}) };
 }
 
@@ -290,12 +314,12 @@ async function knownEmpIds(db: Db) {
 
 // ---- Employees: link Lystloc staff to engineers ------------------------------------------------
 
-export async function lystlocStaff(db: Db) {
+export async function lystlocStaff(db: Db, includeLocation = true) {
   const live = await db.select().from(lystlocEmployees).orderBy(asc(lystlocEmployees.name));
   const att = await db.selectDistinctOn([lystlocAttendance.empId], { empId: lystlocAttendance.empId, name: lystlocAttendance.empName }).from(lystlocAttendance).orderBy(lystlocAttendance.empId, sql`${lystlocAttendance.day} desc`);
   const all = new Map<string, { empId: string; name: string; lastSeenAt: Date | null; address: string }>();
   for (const a of att) all.set(a.empId, { empId: a.empId, name: a.name, lastSeenAt: null, address: '' });
-  for (const l of live) all.set(l.empId, { empId: l.empId, name: l.name || all.get(l.empId)?.name || '', lastSeenAt: l.lastSeenAt, address: l.shortAddress });
+  for (const l of live) all.set(l.empId, { empId: l.empId, name: l.name || all.get(l.empId)?.name || '', lastSeenAt: includeLocation ? l.lastSeenAt : null, address: includeLocation ? l.shortAddress : '' });
   const engs = await db.select({ id: engineers.id, name: engineers.engineerName, lystloc: engineers.lystlocEmployeeId, erp: engineers.erpnextEmployeeId }).from(engineers).where(and(isNull(engineers.deletedAt), ne(engineers.status, 'Left'))).orderBy(asc(engineers.engineerName));
   const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const staff = [...all.values()].map((x) => {
@@ -332,6 +356,148 @@ export async function linkStaff(db: Db, empIdRaw: string, raw: unknown) {
 
 // ---- Customers --------------------------------------------------------------------------------
 
+/** Fail-closed guard for scheduled Lystloc customer sync (matches live/attendance behavior). */
+export function shouldRunLystlocCustomersSync(
+  settings: { lystlocEnabled?: boolean | null },
+  ls: { customerApiKey?: string | null },
+): boolean {
+  return Boolean(settings.lystlocEnabled && ls.customerApiKey?.trim());
+}
+
+export async function runGuardedLystlocCustomersSync(opts: {
+  getSettings: () => Promise<{ lystlocEnabled?: boolean | null }>;
+  lystloc: { customerApiKey?: string | null };
+  sync: () => Promise<unknown>;
+  onError: (err: unknown) => void;
+}): Promise<{ ran: boolean }> {
+  try {
+    const s = await opts.getSettings();
+    if (!shouldRunLystlocCustomersSync(s, opts.lystloc)) return { ran: false };
+    await opts.sync();
+    return { ran: true };
+  } catch (err) {
+    opts.onError(err);
+    return { ran: false };
+  }
+}
+
+export type LystlocLiveHealth = {
+  endpoint: string;
+  status: 'unknown' | 'healthy' | 'cooldown';
+  consecutiveFailures: number;
+  lastSuccessAt: string | null;
+  lastErrorAt: string | null;
+  lastError: string | null;
+  cooldownUntil: string | null;
+};
+
+/**
+ * Capability-aware scheduler guard for optional Lystloc endpoints (live GPS / customers).
+ * - Does NOT permanently disable endpoints or break general-key fallback.
+ * - Applies bounded exponential backoff cooldown on failures.
+ * - Suppresses duplicate error-log spam while reporting changed errors immediately.
+ * - Automatically invalidates stale cooldown when the active credential fingerprint changes.
+ * - Supports authorized manual-refresh recovery via markSuccess() without bypassing adapter rate limits.
+ */
+const endpointSuccessListeners = new Map<string, Set<() => void>>();
+
+/** Notifies registered scheduler guards when an authorized manual or scheduled sync succeeds. */
+export function notifyLystlocEndpointSuccess(endpoint: string): void {
+  const listeners = endpointSuccessListeners.get(endpoint);
+  if (!listeners) return;
+  for (const fn of listeners) fn();
+}
+
+export function onLystlocEndpointSuccess(endpoint: string, listener: () => void): () => void {
+  let listeners = endpointSuccessListeners.get(endpoint);
+  if (!listeners) {
+    listeners = new Set();
+    endpointSuccessListeners.set(endpoint, listeners);
+  }
+  listeners.add(listener);
+  return () => { listeners!.delete(listener); };
+}
+
+export function createLystlocLiveSchedulerGuard(opts: {
+  endpoint?: string;
+  baseCooldownMs?: number;
+  maxCooldownMs?: number;
+  now?: () => number;
+} = {}) {
+  const endpoint = opts.endpoint ?? 'v1.0/get/lt_record';
+  const baseCooldownMs = opts.baseCooldownMs ?? 15 * 60_000;
+  const maxCooldownMs = opts.maxCooldownMs ?? 6 * 60 * 60_000;
+  const now = opts.now ?? Date.now;
+
+  let consecutiveFailures = 0;
+  let cooldownUntilMs = 0;
+  let lastSuccessAt: string | null = null;
+  let lastErrorAt: string | null = null;
+  let lastError: string | null = null;
+  let lastReportedError = '';
+  let lastCredentialHash: string | null = null;
+
+  const fingerprint = (rawKey?: string | null): string | null =>
+    rawKey ? createHash('sha256').update(rawKey).digest('hex').slice(0, 16) : null;
+
+  const reset = (ts = now()) => {
+    consecutiveFailures = 0;
+    cooldownUntilMs = 0;
+    lastSuccessAt = new Date(ts).toISOString();
+    lastError = null;
+    lastReportedError = '';
+  };
+
+  const status = (): LystlocLiveHealth => ({
+    endpoint,
+    status: cooldownUntilMs > now() ? 'cooldown' : lastSuccessAt ? 'healthy' : 'unknown',
+    consecutiveFailures,
+    lastSuccessAt,
+    lastErrorAt,
+    lastError,
+    cooldownUntil: cooldownUntilMs > now() ? new Date(cooldownUntilMs).toISOString() : null,
+  });
+
+  const run = async (
+    fn: () => Promise<unknown>,
+    onError?: (err: unknown) => void,
+    credentialKey?: string | null,
+  ): Promise<{ ran: boolean; skipped?: 'cooldown' }> => {
+    const ts = now();
+    const fp = fingerprint(credentialKey);
+    // Credential rotation invalidates stale cooldown immediately (never logs or stores the secret).
+    if (fp !== null && lastCredentialHash !== null && fp !== lastCredentialHash) {
+      consecutiveFailures = 0;
+      cooldownUntilMs = 0;
+      lastReportedError = '';
+    }
+    if (fp !== null) lastCredentialHash = fp;
+
+    if (cooldownUntilMs > ts) return { ran: false, skipped: 'cooldown' };
+    try {
+      await fn();
+      reset(ts);
+      return { ran: true };
+    } catch (err) {
+      consecutiveFailures += 1;
+      const delay = Math.min(maxCooldownMs, baseCooldownMs * 2 ** Math.max(0, consecutiveFailures - 1));
+      cooldownUntilMs = ts + delay;
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      lastErrorAt = new Date(ts).toISOString();
+      lastError = msg;
+      if (onError && (consecutiveFailures === 1 || msg !== lastReportedError)) {
+        lastReportedError = msg;
+        onError(err);
+      }
+      return { ran: false };
+    }
+  };
+
+  const markSuccess = () => reset(now());
+  onLystlocEndpointSuccess(endpoint, markSuccess);
+  return { run, status, markSuccess };
+}
+
 export async function syncLystlocCustomers(db: Db, lsIn: LystlocSettings & { customerApiKey?: string }, fetchFn?: LystlocFetch) {
   const ls = { ...lsIn, apiKey: lsIn.customerApiKey || lsIn.apiKey };
   if (!ls.apiKey) throw new HttpError(400, 'Lystloc API key is not set. Add LYSTLOC_API_KEY to .env and restart.');
@@ -345,6 +511,7 @@ export async function syncLystlocCustomers(db: Db, lsIn: LystlocSettings & { cus
       .returning({ inserted: sql<boolean>`(xmax = 0)` });
     if (r[0]?.inserted) added++;
   }
+  notifyLystlocEndpointSuccess('v1.1/get/customer_details');
   return { customers: customers.length, added, pages };
 }
 

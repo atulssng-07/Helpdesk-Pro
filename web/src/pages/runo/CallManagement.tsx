@@ -27,6 +27,7 @@ import {
   computeRunoSummary,
   filterRunoCalls,
   formatSnapshotRange,
+  mergeMixedPagedSlice,
   useRunoCallSource,
   useSnapshotFollowUps,
   type ExtendedMatchStatus,
@@ -186,13 +187,53 @@ function FollowUpBadge({ status }: { status: 'none' | 'pending' | 'completed' })
   return <span className="cm-badge cm-badge-muted">None</span>;
 }
 
+type RunoFreshnessBanner = {
+  automaticSync: boolean;
+  syncIntervalMinutes: number;
+  mode: string;
+  isRealTime: boolean;
+  latestAvailableThroughDate: string;
+  latestSyncedSourceDate: string | null;
+  lastCompletedDate: string | null;
+  lastSyncSuccessAt: string | null;
+  lastSyncErrorCode: string | null;
+};
+
 function StatusNotice() {
+  const [freshness, setFreshness] = useState<RunoFreshnessBanner | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api<RunoFreshnessBanner>('GET', '/runo/freshness')
+      .then((res) => { if (active) { setFreshness(res); setFailed(false); } })
+      .catch(() => { if (active) setFailed(true); });
+    return () => { active = false; };
+  }, []);
+
   return (
     <div className="alert cm-demo-banner" role="note">
       <Info size={16} aria-hidden="true" />
       <span>
-        <strong>Local PostgreSQL records:</strong> Normal browsing, search, and filters make zero Runo API calls.
-        Automatic synchronization and historical call-log import remain <strong>disabled</strong>.
+        <strong>Local PostgreSQL records:</strong> Browsing, search, and filters make zero Runo API calls.{' '}
+        {failed ? (
+          <>Synchronization status is temporarily unavailable.</>
+        ) : !freshness ? (
+          <>Checking synchronization status…</>
+        ) : freshness.automaticSync ? (
+          <>
+            Automatic historical synchronization is <strong>enabled every {freshness.syncIntervalMinutes} minutes</strong>.
+            {' '}Runo call data is available through yesterday (T-1)
+            {freshness.latestSyncedSourceDate ? <> · Latest synced date: <strong>{freshness.latestSyncedSourceDate}</strong></> : null}
+            {freshness.lastSyncSuccessAt ? <> · Last sync: {formatDateTime(freshness.lastSyncSuccessAt)}</> : null}
+            {freshness.lastSyncErrorCode ? <> · Last error: <strong>{freshness.lastSyncErrorCode}</strong></> : null}.
+          </>
+        ) : (
+          <>
+            Automatic synchronization is currently <strong>disabled</strong>.
+            {freshness.latestSyncedSourceDate ? <> Latest synced date: <strong>{freshness.latestSyncedSourceDate}</strong> (T-1 historical).</> : null}
+          </>
+        )}
       </span>
     </div>
   );
@@ -260,10 +301,11 @@ function SnapshotBanner({ meta }: { meta: SnapshotMeta | null }) {
 // ---- 1. Call Dashboard --------------------------------------------------------------------
 
 export function CallDashboard() {
-  const { isSnapshot, snapshotMeta, summary: rawSummary, items, loading, error } = useRunoCallSource();
-  const snapFu = useSnapshotFollowUps();
+  const [snapshotUserId, setSnapshotUserId] = useState<number | null>(null);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const { isSnapshot, snapshotMeta, snapshotEmployees, summary: rawSummary, items, loading, error } = useRunoCallSource({ snapshotUserId, fromDate, toDate });
+  const snapFu = useSnapshotFollowUps();
   const filteredItems = useMemo(() => filterRunoCalls(items, { fromDate, toDate }), [items, fromDate, toDate]);
   const summary = useMemo(
     () => (rawSummary ? (fromDate || toDate ? computeRunoSummary(filteredItems, rawSummary.mapped) : rawSummary) : null),
@@ -288,13 +330,25 @@ export function CallDashboard() {
       ) : (
         <>
           {isSnapshot && <SnapshotBanner meta={snapshotMeta} />}
-          {items.length > 0 && (
+          {(items.length > 0 || snapshotEmployees.length > 1 || fromDate || toDate) && (
             <div className="card" style={{ marginBottom: 14 }}>
               <div className="cm-filters">
+                {snapshotEmployees.length > 1 && (
+                  <select
+                    value={snapshotUserId ?? ''}
+                    onChange={(e) => setSnapshotUserId(e.target.value ? Number(e.target.value) : null)}
+                    aria-label="Filter by employee"
+                  >
+                    <option value="">All employees</option>
+                    {snapshotEmployees.map((emp) => (
+                      <option key={emp.userId} value={emp.userId}>{emp.name}</option>
+                    ))}
+                  </select>
+                )}
                 <input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} aria-label="Dashboard from date" />
                 <input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} aria-label="Dashboard to date" />
-                {(fromDate || toDate) && (
-                  <button type="button" className="btn btn-secondary" onClick={() => { setFromDate(''); setToDate(''); }}>Clear dates</button>
+                {(fromDate || toDate || snapshotUserId !== null) && (
+                  <button type="button" className="btn btn-secondary" onClick={() => { setSnapshotUserId(null); setFromDate(''); setToDate(''); }}>Clear</button>
                 )}
               </div>
             </div>
@@ -418,23 +472,119 @@ export function CallDashboard() {
 // ---- 2. Call Logs -------------------------------------------------------------------------
 
 export function CallLogs() {
-  const { isSnapshot, snapshotMeta, summary, items, employees, loading, error } = useRunoCallSource();
   const [search, setSearch] = useState('');
   const [direction, setDirection] = useState<'all' | DemoCallDirection>('all');
   const [runoUserId, setRunoUserId] = useState('all');
+  const [snapshotUserId, setSnapshotUserId] = useState<number | null>(null);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const { source, isSnapshot, snapshotMeta, snapshotEmployees, dbTotal, snapOnlyItems, summary, items, employees, loading, error } = useRunoCallSource({ snapshotUserId, fromDate, toDate });
+  const usingSnapshotEmployeeSelect = isSnapshot && dbTotal === 0 && snapshotEmployees.length > 1;
+  // Always use server-side pagination whenever PostgreSQL holds records so >100 DB rows
+  // remain accessible and searchable without unbounded downloads, while preserving unique snapshot rows.
+  const useServerPaging = source === 'db' || dbTotal > 0;
+
+  const [dbPageData, setDbPageData] = useState<RunoCallsResponse | null>(null);
+  const [dbPageLoading, setDbPageLoading] = useState(false);
+  const [dbPageError, setDbPageError] = useState('');
+
+  const matchingSnapItems = useMemo(
+    () => (useServerPaging ? filterRunoCalls(snapOnlyItems, { search, direction, runoUserId, fromDate, toDate }) : []),
+    [useServerPaging, snapOnlyItems, search, direction, runoUserId, fromDate, toDate],
+  );
+  const needsExactMixedMerge = useServerPaging && matchingSnapItems.length > 0;
+  const [mixedDbPrefix, setMixedDbPrefix] = useState<UnifiedRunoCall[] | null>(null);
+
+  useEffect(() => {
+    if (!needsExactMixedMerge) {
+      setMixedDbPrefix(null);
+      return;
+    }
+    let active = true;
+    const neededRows = page * PAGE_SIZE;
+    const pagesToFetch = Math.max(1, Math.ceil(neededRows / 100));
+    const baseQs = new URLSearchParams({ pageSize: '100' });
+    if (search.trim()) baseQs.set('search', search.trim());
+    if (direction !== 'all') baseQs.set('direction', direction);
+    if (runoUserId !== 'all') baseQs.set('runoUserId', runoUserId);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) baseQs.set('fromDate', fromDate);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) baseQs.set('toDate', toDate);
+
+    setDbPageLoading(true);
+    setDbPageError('');
+    Promise.all(
+      Array.from({ length: pagesToFetch }, (_, i) => {
+        const pqs = new URLSearchParams(baseQs);
+        pqs.set('page', String(i + 1));
+        return api<RunoCallsResponse>('GET', `/runo/calls?${pqs.toString()}`);
+      }),
+    )
+      .then((responses) => {
+        if (!active) return;
+        const first = responses[0];
+        if (first) setDbPageData(first);
+        const flat = responses.flatMap((r) => (r.items ?? []) as UnifiedRunoCall[]);
+        setMixedDbPrefix(flat);
+      })
+      .catch((err) => {
+        if (active) setDbPageError(err instanceof ApiError ? err.message : 'Unable to load call logs.');
+      })
+      .finally(() => {
+        if (active) setDbPageLoading(false);
+      });
+    return () => { active = false; };
+  }, [needsExactMixedMerge, page, search, direction, runoUserId, fromDate, toDate]);
+
+  useEffect(() => {
+    if (!useServerPaging || needsExactMixedMerge) {
+      if (!useServerPaging) {
+        setDbPageData(null);
+        setDbPageError('');
+      }
+      return;
+    }
+    let active = true;
+    setDbPageLoading(true);
+    setDbPageError('');
+    const qs = new URLSearchParams({ page: String(page), pageSize: String(PAGE_SIZE) });
+    if (search.trim()) qs.set('search', search.trim());
+    if (direction !== 'all') qs.set('direction', direction);
+    if (runoUserId !== 'all') qs.set('runoUserId', runoUserId);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) qs.set('fromDate', fromDate);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) qs.set('toDate', toDate);
+    api<RunoCallsResponse>('GET', `/runo/calls?${qs.toString()}`)
+      .then((res) => {
+        if (active) setDbPageData(res);
+      })
+      .catch((err) => {
+        if (active) setDbPageError(err instanceof ApiError ? err.message : 'Unable to load call logs.');
+      })
+      .finally(() => {
+        if (active) setDbPageLoading(false);
+      });
+    return () => { active = false; };
+  }, [useServerPaging, needsExactMixedMerge, page, search, direction, runoUserId, fromDate, toDate]);
 
   const filtered = useMemo(
-    () => filterRunoCalls(items, { search, direction, runoUserId, fromDate, toDate }),
-    [items, search, direction, runoUserId, fromDate, toDate],
+    () => (useServerPaging ? [] : filterRunoCalls(items, { search, direction, runoUserId: usingSnapshotEmployeeSelect ? 'all' : runoUserId, fromDate, toDate })),
+    [useServerPaging, items, search, direction, runoUserId, usingSnapshotEmployeeSelect, fromDate, toDate],
   );
-  const total = filtered.length;
+  const dbFilteredTotal = dbPageData?.total ?? dbTotal;
+  const total = useServerPaging ? dbFilteredTotal + matchingSnapItems.length : filtered.length;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
-  const rows: UnifiedRunoCall[] = filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const rows: UnifiedRunoCall[] = useMemo(() => {
+    if (!useServerPaging) return filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+    if (needsExactMixedMerge) {
+      return mergeMixedPagedSlice(mixedDbPrefix ?? [], 0, matchingSnapItems, (safePage - 1) * PAGE_SIZE, PAGE_SIZE);
+    }
+    return (dbPageData?.items ?? []) as UnifiedRunoCall[];
+  }, [useServerPaging, needsExactMixedMerge, mixedDbPrefix, filtered, safePage, dbPageData, matchingSnapItems]);
+  const activeEmployees = useServerPaging && dbPageData?.employees?.length ? dbPageData.employees : employees;
+  const activeLoading = useServerPaging ? (loading || dbPageLoading) : loading;
+  const activeError = useServerPaging ? (dbPageError || error) : error;
 
   return (
     <CallFrame title="Call Logs" subtitle="Searchable telephone call history with filters and expandable record details.">
@@ -445,19 +595,30 @@ export function CallLogs() {
           <select value={direction} onChange={(e) => { setDirection(e.target.value as 'all' | DemoCallDirection); setPage(1); }} aria-label="Filter by call type">
             <option value="all">All types</option><option value="incoming">Incoming</option><option value="outgoing">Outgoing</option><option value="missed">Missed</option>
           </select>
-          <select value={runoUserId} onChange={(e) => { setRunoUserId(e.target.value); setPage(1); }} aria-label="Filter by employee">
-            <option value="all">All employees</option>
-            {employees.map((emp) => <option key={emp.runoUserId} value={emp.runoUserId}>{emp.label}</option>)}
-          </select>
+          {usingSnapshotEmployeeSelect ? (
+            <select
+              value={snapshotUserId ?? ''}
+              onChange={(e) => { setSnapshotUserId(e.target.value ? Number(e.target.value) : null); setPage(1); setExpanded(null); }}
+              aria-label="Filter by employee"
+            >
+              <option value="">All employees</option>
+              {snapshotEmployees.map((emp) => <option key={emp.userId} value={emp.userId}>{emp.name}</option>)}
+            </select>
+          ) : (
+            <select value={runoUserId} onChange={(e) => { setRunoUserId(e.target.value); setPage(1); }} aria-label="Filter by employee">
+              <option value="all">All employees</option>
+              {activeEmployees.map((emp) => <option key={emp.runoUserId} value={emp.runoUserId}>{emp.label}</option>)}
+            </select>
+          )}
           <input type="date" value={fromDate} onChange={(e) => { setFromDate(e.target.value); setPage(1); }} aria-label="From date" />
           <input type="date" value={toDate} onChange={(e) => { setToDate(e.target.value); setPage(1); }} aria-label="To date" />
-          <button type="button" className="btn btn-secondary" onClick={() => { setSearch(''); setDirection('all'); setRunoUserId('all'); setFromDate(''); setToDate(''); setPage(1); }}>Clear</button>
+          <button type="button" className="btn btn-secondary" onClick={() => { setSearch(''); setDirection('all'); setRunoUserId('all'); setSnapshotUserId(null); setFromDate(''); setToDate(''); setPage(1); setExpanded(null); }}>Clear</button>
         </div>
 
-        {loading ? (
+        {activeLoading ? (
           <div className="cm-empty" aria-busy="true"><p className="muted">Loading call logs…</p></div>
-        ) : error ? (
-          <div className="alert alert-error" role="alert">Could not load call logs: {error}</div>
+        ) : activeError ? (
+          <div className="alert alert-error" role="alert">Could not load call logs: {activeError}</div>
         ) : summary && !summary.mapped ? (
           <UnmappedState />
         ) : rows.length === 0 ? (
@@ -1029,6 +1190,17 @@ type LiveRunoStatus = DemoRunoStatus & {
   unmappedUsersCount?: number;
   lastDirectorySyncAt?: string | null;
   cachedCallsCount?: number;
+  syncIntervalMinutes?: number;
+  dataFreshness?: {
+    mode: string;
+    isRealTime: boolean;
+    latestAvailableThroughDate: string;
+    latestSyncedSourceDate: string | null;
+    lastCompletedDate: string | null;
+    lastSyncSuccessAt: string | null;
+    lastSyncErrorCode: string | null;
+    note: string;
+  };
 };
 
 export function CallUserMapping() {
@@ -1489,8 +1661,10 @@ export function CallIntegrationStatus() {
           <table className="table">
             <tbody>
               <tr><td><strong>Manual user directory sync</strong></td><td className="mono">{status?.directorySyncEnabled ? 'Enabled' : 'Disabled'}</td><td className="muted">Requires RUNO_ENABLED=true and RUNO_BUDGET_DATABASE_URL.</td></tr>
-              <tr><td><strong>Automatic synchronization</strong></td><td className="mono">{status?.automaticSync ? 'Enabled' : 'Disabled'}</td><td className="muted">Zero background Runo polling active.</td></tr>
-              <tr><td><strong>Historical call-log import</strong></td><td className="mono">{status?.callLogImportEnabled ? 'Enabled' : 'Disabled'}</td><td className="muted">Disabled pending provider global callId uniqueness confirmation.</td></tr>
+              <tr><td><strong>Automatic synchronization</strong></td><td className="mono">{status?.automaticSync ? `Enabled (every ${status.syncIntervalMinutes ?? 15} min)` : 'Disabled'}</td><td className="muted">{status?.automaticSync ? 'Scheduled historical T-1 Runo sync active.' : 'Zero background Runo polling active.'}</td></tr>
+              <tr><td><strong>Data freshness</strong></td><td className="mono">{status?.dataFreshness?.isRealTime ? 'Real-time' : 'Historical (T-1 only)'}</td><td className="muted">{status?.dataFreshness?.note ?? 'Runo REST call logs API serves historical data through yesterday (T-1) only.'}</td></tr>
+              <tr><td><strong>Latest synced call date</strong></td><td className="mono">{status?.dataFreshness?.latestSyncedSourceDate ?? 'None'}</td><td className="muted">Available through {status?.dataFreshness?.latestAvailableThroughDate ?? '—'} · Last sync: {status?.dataFreshness?.lastSyncSuccessAt ? formatDateTime(status.dataFreshness.lastSyncSuccessAt) : 'Never'}</td></tr>
+              <tr><td><strong>Historical call-log import</strong></td><td className="mono">{status?.callLogImportEnabled ? 'Enabled' : 'Disabled'}</td><td className="muted">Requires RUNO_ENABLED=true, RUNO_AUTO_SYNC=true, and RUNO_BUDGET_DATABASE_URL.</td></tr>
               <tr><td><strong>Cached call logs (local DB)</strong></td><td className="mono">{status?.cachedCallsCount ?? 0}</td><td className="muted">Reads from PostgreSQL with zero Runo API requests.</td></tr>
               <tr><td><strong>Persistent budget cooldown</strong></td><td className="mono">{status?.activeCooldownUntil ? `Active until ${formatDateTime(status.activeCooldownUntil)}` : status?.budgetTelemetryAvailable ? 'None' : 'Unavailable'}</td><td className="muted">Read-only check against helpdesk_runo_live_budget.</td></tr>
               <tr><td><strong>Credentials configured</strong></td><td className="mono">{status ? (status.configured ? 'Yes' : 'No') : '—'}</td><td className="muted">Credentials are never exposed to the browser.</td></tr>

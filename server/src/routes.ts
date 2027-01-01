@@ -10,7 +10,8 @@ import { commandCentre } from './dashboard/command.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
-import type { LystlocFetch } from './performance/lystloc-adapter.js';
+import { getLystlocEndpointHealth, type LystlocFetch } from './performance/lystloc-adapter.js';
+import { yesterdayInTimezone } from './runo/scheduler.js';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { checkCredentials, checkPassword, requireLogin, toPublicUser } from './auth/auth.js';
@@ -62,7 +63,7 @@ import {
 } from './escalations/escalations.service.js';
 import { evaluateEscalations } from './escalations/engine.service.js';
 import { escalationOperationalStatus, listEscalationDeliveries } from './escalations/notifications.service.js';
-import { loadMultiDateSnapshots } from './runo/snapshots.js';
+import { aggregateSnapshots, loadMultiDateSnapshots } from './runo/snapshots.js';
 import { createSnapshotFollowUp, listSnapshotFollowUps, updateSnapshotFollowUp } from './runo/snapshot-follow-ups.js';
 import {
   enrichSnapshotWithMatchingAndLinks,
@@ -452,7 +453,8 @@ export function apiRoutes(
   api.use(auditMiddleware(db));
 
   api.get('/runo/status', async (req, res) => {
-    if (!req.access!.isAdmin) { res.status(403).json({ error: 'Administrator access required.' }); return; }
+    const canReadAllCalls = req.access!.isAdmin || level(req.access!, 'Call Management', 'read') === 'all';
+    if (!canReadAllCalls) { res.status(403).json({ error: 'Authorized Call Management (all) or Administrator access required.' }); return; }
     res.setHeader('Cache-Control', 'no-store');
     const base = runoStatus(config.runo);
     const stats = await getRunoDirectoryStats(db);
@@ -492,10 +494,38 @@ export function apiRoutes(
       }
     }
 
+    // Read-only data freshness telemetry from local PostgreSQL (never labels T-1 data as real-time).
+    let latestSyncedSourceDate: string | null = null;
+    let lastCompletedDate: string | null = null;
+    let lastSyncSuccessAt: string | null = null;
+    let lastSyncErrorCode: string | null = null;
+    try {
+      const fRes = await db.execute(sql`SELECT max(source_date)::text AS max_date FROM runo_call_logs`);
+      latestSyncedSourceDate = (fRes.rows[0] as { max_date?: string | null } | undefined)?.max_date ?? null;
+      const sRes = await db.execute(sql`SELECT last_completed_date::text, last_success_at, last_error_code FROM runo_sync_state WHERE process_name = 'all' LIMIT 1`);
+      const sRow = sRes.rows[0] as { last_completed_date?: string | null; last_success_at?: Date | string | null; last_error_code?: string | null } | undefined;
+      lastCompletedDate = sRow?.last_completed_date ?? null;
+      lastSyncSuccessAt = sRow?.last_success_at ? new Date(sRow.last_success_at).toISOString() : null;
+      lastSyncErrorCode = sRow?.last_error_code ?? null;
+    } catch {
+      // Telemetry query is strictly best-effort and never breaks status endpoint.
+    }
+
     res.json({
       ...base,
       directorySyncEnabled: config.runo.enabled && budgetConfigured && config.runo.dailyBudget > 0,
-      callLogImportEnabled: false,
+      callLogImportEnabled: config.runo.enabled && config.runo.autoSync && budgetConfigured && config.runo.dailyBudget > 0,
+      syncIntervalMinutes: config.runo.syncIntervalMinutes,
+      dataFreshness: {
+        mode: 'historical_t_minus_1',
+        isRealTime: false,
+        latestAvailableThroughDate: yesterdayInTimezone(Date.now(), config.timezone),
+        latestSyncedSourceDate,
+        lastCompletedDate,
+        lastSyncSuccessAt,
+        lastSyncErrorCode,
+        note: 'Runo REST call logs API serves historical data through yesterday (T-1) only. Same-day live calls require Runo Webhooks.',
+      },
       budgetConfigured,
       budgetTelemetryAvailable,
       dailyBudget: config.runo.dailyBudget,
@@ -506,6 +536,38 @@ export function apiRoutes(
       remainingUsable,
       activeCooldownUntil,
       ...stats,
+    });
+  });
+
+  /** Minimal RBAC-safe freshness endpoint for Call Management banners (zero budget/credential metadata).
+   *  Guarded by /^\/runo(\/|$)/ -> Call Management: read. */
+  api.get('/runo/freshness', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    let latestSyncedSourceDate: string | null = null;
+    let lastCompletedDate: string | null = null;
+    let lastSyncSuccessAt: string | null = null;
+    let lastSyncErrorCode: string | null = null;
+    try {
+      const fRes = await db.execute(sql`SELECT max(source_date)::text AS max_date FROM runo_call_logs`);
+      latestSyncedSourceDate = (fRes.rows[0] as { max_date?: string | null } | undefined)?.max_date ?? null;
+      const sRes = await db.execute(sql`SELECT last_completed_date::text, last_success_at, last_error_code FROM runo_sync_state WHERE process_name = 'all' LIMIT 1`);
+      const sRow = sRes.rows[0] as { last_completed_date?: string | null; last_success_at?: Date | string | null; last_error_code?: string | null } | undefined;
+      lastCompletedDate = sRow?.last_completed_date ?? null;
+      lastSyncSuccessAt = sRow?.last_success_at ? new Date(sRow.last_success_at).toISOString() : null;
+      lastSyncErrorCode = sRow?.last_error_code ?? null;
+    } catch {
+      // Strictly best-effort; never leaks DB internals.
+    }
+    res.json({
+      automaticSync: Boolean(config.runo.enabled && config.runo.autoSync),
+      syncIntervalMinutes: config.runo.syncIntervalMinutes,
+      mode: 'historical_t_minus_1',
+      isRealTime: false,
+      latestAvailableThroughDate: yesterdayInTimezone(Date.now(), config.timezone),
+      latestSyncedSourceDate,
+      lastCompletedDate,
+      lastSyncSuccessAt,
+      lastSyncErrorCode,
     });
   });
 
@@ -552,26 +614,127 @@ export function apiRoutes(
 
   api.get('/runo/summary', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json(await getRunoSummary(db, { id: req.user!.id, isAdmin: req.access!.isAdmin }));
+    res.json(await getRunoSummary(db, { id: req.user!.id, isAdmin: req.access!.isAdmin, access: req.access! }));
   });
 
-  /** Strictly read-only isolated multi-date historical snapshots for the authenticated employee (zero DB writes, zero WO/follow-up links). */
+  /** Strictly read-only isolated multi-date historical snapshots (zero DB writes, zero external API calls).
+   *  Dynamic RBAC matching Call Management permission scopes (zero hardcoded role names):
+   *   - Admin or Call Management read=all: aggregates across all active reviewed mapped employees, or filters to ?userId=.
+   *   - Call Management read=own: strictly restricted to own active reviewed mapping; foreign ?userId= returns 403.
+   */
   api.get('/runo/snapshot', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    // Verify current reviewed mapping exists in PostgreSQL (prevents stale snapshot access after revocation)
+    const canReadAllCalls = req.access!.isAdmin || level(req.access!, 'Call Management', 'read') === 'all';
+    const rawUserIdParam = req.query.userId;
+    const hasExplicitUserId = rawUserIdParam !== undefined && rawUserIdParam !== '';
+    let requestedUserId: number | null = null;
+
+    if (hasExplicitUserId) {
+      if (typeof rawUserIdParam !== 'string' || !/^[1-9]\d*$/.test(rawUserIdParam)) {
+        throw new HttpError(400, 'Invalid userId filter.');
+      }
+      const parsedUserId = Number(rawUserIdParam);
+      if (!Number.isSafeInteger(parsedUserId) || parsedUserId <= 0) {
+        throw new HttpError(400, 'Invalid userId filter.');
+      }
+      if (!canReadAllCalls && parsedUserId !== req.user!.id) {
+        throw new HttpError(403, 'Not permitted: you can only view your own historical Runo snapshots.');
+      }
+      requestedUserId = parsedUserId;
+    }
+
+    const fromDate = typeof req.query.fromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.fromDate) ? req.query.fromDate : undefined;
+    const toDate = typeof req.query.toDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.toDate) ? req.query.toDate : undefined;
+    const canReadCustomers = req.access!.isAdmin || can(req.access!, 'Customer', 'read');
+
+    type MappedUserRow = { user_id: number; runo_user_id: string; full_name: string; username: string };
+
+    if (canReadAllCalls) {
+      const allMaps = await db.execute(
+        sql`SELECT m.user_id, m.runo_user_id, u.full_name, u.username
+            FROM runo_user_mappings m
+            JOIN users u ON u.id = m.user_id
+            WHERE u.is_active = true
+              AND m.reviewed_at IS NOT NULL
+            ORDER BY m.user_id`,
+      );
+      const eligible = allMaps.rows as MappedUserRow[];
+      const employees = eligible.map((r) => ({
+        userId: Number(r.user_id),
+        name: r.full_name || r.username,
+        runoUserId: r.runo_user_id,
+      }));
+
+      const targets = requestedUserId !== null
+        ? eligible.filter((r) => Number(r.user_id) === requestedUserId)
+        : eligible;
+
+      if (!targets.length) {
+        res.json({ available: false, isHistoricalSnapshot: true, employees, items: [] });
+        return;
+      }
+
+      const runoIds = targets.map((t) => t.runo_user_id);
+      const existingDbRes = await db.execute(
+        sql`SELECT external_call_id FROM runo_call_logs WHERE runo_user_id = ANY(${sql.param(runoIds)})`,
+      );
+      const existingExternalIds = new Set(
+        (existingDbRes.rows as { external_call_id: string }[]).map((r) => String(r.external_call_id)),
+      );
+
+      const perEmployee = await Promise.all(
+        targets.map(async (row) => {
+          const uid = Number(row.user_id);
+          const employeeName = row.full_name || row.username;
+          const rawSnap = loadMultiDateSnapshots({
+            userId: uid,
+            runoUserId: row.runo_user_id,
+            employeeName,
+            fromDate,
+            toDate,
+          });
+          return enrichSnapshotWithMatchingAndLinks(
+            db,
+            { id: uid, fullName: row.full_name ?? '', username: row.username ?? '' },
+            row.runo_user_id,
+            rawSnap,
+            { canReadCustomers },
+          );
+        }),
+      );
+
+      const aggregated = aggregateSnapshots(perEmployee, {
+        label: requestedUserId !== null ? (targets[0]!.full_name || targets[0]!.username) : 'All mapped employees',
+        excludeExternalCallIds: existingExternalIds,
+      });
+      res.json({ ...aggregated, employees });
+      return;
+    }
+
+    // Non-admin: strictly verify own active reviewed mapping in PostgreSQL
     const mapRes = await db.execute(
-      sql`SELECT runo_user_id FROM runo_user_mappings WHERE user_id = ${req.user!.id} LIMIT 1`,
+      sql`SELECT m.user_id, m.runo_user_id, u.full_name, u.username
+          FROM runo_user_mappings m
+          JOIN users u ON u.id = m.user_id
+          WHERE m.user_id = ${req.user!.id}
+            AND u.is_active = true
+            AND m.reviewed_at IS NOT NULL
+          LIMIT 1`,
     );
-    const mappedRow = mapRes.rows[0] as { runo_user_id?: string } | undefined;
+    const mappedRow = mapRes.rows[0] as MappedUserRow | undefined;
     if (!mappedRow?.runo_user_id) {
       res.json({ available: false, isHistoricalSnapshot: true, items: [] });
       return;
     }
 
-    const fromDate = typeof req.query.fromDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.fromDate) ? req.query.fromDate : undefined;
-    const toDate = typeof req.query.toDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.toDate) ? req.query.toDate : undefined;
-    const employeeName = req.user!.fullName || req.user!.username;
+    const existingDbRes = await db.execute(
+      sql`SELECT external_call_id FROM runo_call_logs WHERE runo_user_id = ${mappedRow.runo_user_id}`,
+    );
+    const existingExternalIds = new Set(
+      (existingDbRes.rows as { external_call_id: string }[]).map((r) => String(r.external_call_id)),
+    );
 
+    const employeeName = mappedRow.full_name || mappedRow.username || req.user!.fullName || req.user!.username;
     const rawSnap = loadMultiDateSnapshots({
       userId: req.user!.id,
       runoUserId: mappedRow.runo_user_id,
@@ -579,15 +742,14 @@ export function apiRoutes(
       fromDate,
       toDate,
     });
-    res.json(
-      await enrichSnapshotWithMatchingAndLinks(
-        db,
-        { id: req.user!.id, fullName: req.user!.fullName, username: req.user!.username },
-        mappedRow.runo_user_id,
-        rawSnap,
-        { canReadCustomers: req.access!.isAdmin || can(req.access!, 'Customer', 'read') },
-      ),
+    const enriched = await enrichSnapshotWithMatchingAndLinks(
+      db,
+      { id: req.user!.id, fullName: req.user!.fullName, username: req.user!.username },
+      mappedRow.runo_user_id,
+      rawSnap,
+      { canReadCustomers },
     );
+    res.json(aggregateSnapshots([enriched], { label: employeeName, excludeExternalCallIds: existingExternalIds }));
   });
 
   // ---- Phase 9B: Auditable per-record manual customer associations for snapshots ----
@@ -2176,6 +2338,7 @@ export function apiRoutes(
       erpnextConfigured: !!(config.erpnext.url && config.erpnext.apiKey),
       lastSync: last ? JSON.parse(last.value) : null,
       lystlocApi: { configured: !!config.lystloc.apiKey, url: config.lystloc.base },
+      lystlocEndpointHealth: getLystlocEndpointHealth(),
       canEdit: req.access!.isAdmin,
     });
   });
@@ -2204,16 +2367,25 @@ export function apiRoutes(
   const lyLimit = rateLimit(60, 60 * 60_000);
   api.get('/lystloc/attendance', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ...(await attendanceBoard(db, typeof req.query.date === 'string' && req.query.date ? req.query.date : todayIn(config.timezone), config.timezone, req.access!.isAdmin)), configured: !!config.lystloc.apiKey });
+    const attScope = req.access!.isAdmin || level(req.access!, 'Attendance', 'read') === 'all'
+      ? { mode: 'all' as const }
+      : {
+          mode: 'own' as const,
+          engineerId: (await db.select({ id: engineers.id }).from(engineers).where(and(eq(engineers.userId, req.user!.id), isNull(engineers.deletedAt))).limit(1))[0]?.id ?? null,
+        };
+    res.json({ ...(await attendanceBoard(db, typeof req.query.date === 'string' && req.query.date ? req.query.date : todayIn(config.timezone), config.timezone, req.access!.isAdmin, attScope)), configured: !!config.lystloc.apiKey });
   });
   api.post('/lystloc/attendance/refresh', lyLimit, async (req, res) => {
+    perfReview(req);
     res.json(await refreshAttendance(db, config.lystloc, lystlocFetch, config.timezone, typeof req.body?.date === 'string' ? req.body.date : undefined));
   });
-  api.post('/lystloc/live/refresh', lyLimit, async (_req, res) => {
+  api.post('/lystloc/live/refresh', lyLimit, async (req, res) => {
+    perfReview(req);
     res.json(await syncLiveTracking(db, config.lystloc, lystlocFetch));
   });
-  api.get('/lystloc/staff', async (_req, res) => {
-    res.json(await lystlocStaff(db));
+  api.get('/lystloc/staff', async (req, res) => {
+    const canSeeLocation = req.access!.isAdmin || can(req.access!, 'Live Location', 'read');
+    res.json(await lystlocStaff(db, canSeeLocation));
   });
   api.put('/lystloc/staff/:empId', async (req, res) => {
     res.json(await linkStaff(db, String(req.params.empId), req.body));

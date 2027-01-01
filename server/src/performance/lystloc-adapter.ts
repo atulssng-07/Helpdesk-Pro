@@ -38,22 +38,98 @@ export type LystlocCheckin = {
 
 export class LystlocError extends Error {}
 
+import crypto from 'node:crypto';
+
 let workingFormat: { fmt: 'json' | 'form'; tz: string } | null = null; // remembered once Lystloc accepts one
+const AUTH_COOLDOWN_MS = 60 * 60_000;
+const endpointCooldownUntil = new Map<string, { endpoint: string; until: number; reason: string }>();
+
+const keyScope = (apiKey: string): string =>
+  crypto.createHash('sha256').update(apiKey.trim()).digest('hex').slice(0, 12);
+
+const cooldownMapKey = (endpoint: string, apiKey: string): string =>
+  `${endpoint}::${keyScope(apiKey)}`;
+
+/** True when Lystloc explicitly rejects the API key (retrying the same key will never succeed). */
+export function isLystlocAuthError(message: string): boolean {
+  return /api key do not match|invalid api key|unauthorized/i.test(message);
+}
+
+/** Clears per-endpoint auth/rate-limit cooldown (e.g., for tests or after rotating credentials). */
+export function clearLystlocEndpointCooldown(endpoint?: string): void {
+  if (!endpoint) {
+    endpointCooldownUntil.clear();
+    return;
+  }
+  for (const [k, v] of endpointCooldownUntil.entries()) {
+    if (v.endpoint === endpoint) endpointCooldownUntil.delete(k);
+  }
+}
+
+/** Read-only snapshot of active per-endpoint Lystloc cooldowns (no secrets). */
+export function getLystlocEndpointHealth(now = Date.now()): Array<{ endpoint: string; cooldownUntil: string; reason: string }> {
+  const rows: Array<{ endpoint: string; cooldownUntil: string; reason: string }> = [];
+  for (const info of endpointCooldownUntil.values()) {
+    if (info.until > now) {
+      rows.push({ endpoint: info.endpoint, cooldownUntil: new Date(info.until).toISOString(), reason: info.reason });
+    }
+  }
+  return rows;
+}
+
+/** Parses numeric seconds or HTTP-date Retry-After header into milliseconds (unclamped upper bound). */
+export function parseRetryAfterMs(retryAfterHeader?: string | null, now = Date.now()): number | null {
+  const raw = retryAfterHeader?.trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return Math.max(250, Number(raw) * 1000);
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) return Math.max(250, parsedDate - now);
+  return null;
+}
+
+/**
+ * Computes bounded inline retry delay in ms for HTTP 429 / transient 5xx responses.
+ * When Retry-After exceeds 30 seconds, callers MUST record an endpoint cooldown instead of retrying early.
+ */
+export function lystlocRetryDelayMs(
+  attempt: number,
+  retryAfterHeader?: string | null,
+  random: () => number = Math.random,
+  now = Date.now(),
+): number {
+  const parsed = parseRetryAfterMs(retryAfterHeader, now);
+  if (parsed !== null) {
+    return Math.min(30_000, parsed);
+  }
+  const base = Math.min(10_000, 500 * 2 ** Math.max(0, attempt));
+  return base + Math.floor(base * 0.2 * Math.max(0, Math.min(1, random())));
+}
 
 /**
  * One Lystloc call. Lystloc's docs list every endpoint as POST with api_key (+ timezone) but do not say
  * JSON or form data, so JSON is tried first, then form data, and both "Asia/Kolkata" spellings.
+ * Applies bounded retry with exponential backoff on HTTP 429 / 5xx; records endpoint+key-scoped cooldown
+ * when Retry-After exceeds 30s or when API key mismatch occurs so working endpoints stay isolated.
  */
 export async function lystlocPost(
   s: LystlocSettings,
   path: string,
   params: Record<string, string>,
   fetchImpl: Fetch = fetch,
-  opts: { noTimezone?: boolean } = {},
+  opts: { noTimezone?: boolean; maxRetries?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
 ): Promise<{ response: unknown; meta: unknown; format: string }> {
   if (!s.apiKey) throw new LystlocError('Lystloc API key is not set. Add LYSTLOC_API_KEY to .env and restart.');
-  const url = `${s.base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
+  const now = opts.now ?? Date.now;
+  const endpointKey = path.replace(/^\/+/, '');
+  const scopeKey = cooldownMapKey(endpointKey, s.apiKey);
+  const cd = endpointCooldownUntil.get(scopeKey);
+  if (cd && cd.until > now()) {
+    throw new LystlocError(`Lystloc endpoint ${endpointKey} is in cooldown until ${new Date(cd.until).toISOString()} (${cd.reason}).`);
+  }
+  const url = `${s.base.replace(/\/+$/, '')}/${endpointKey}`;
   const lower = s.timezone.replace(/\/(\w)/, (_m, c: string) => `/${c.toLowerCase()}`); // "Asia/kolkata" spelling
+  const maxRetries = Math.max(0, Math.min(opts.maxRetries ?? 2, 3));
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const tries: { fmt: 'json' | 'form'; tz: string }[] = [
     ...(workingFormat ? [workingFormat] : []),
     { fmt: 'json', tz: s.timezone },
@@ -68,16 +144,37 @@ export async function lystlocPost(
     if (seen.has(key)) continue;
     seen.add(key);
     const payload: Record<string, string> = { api_key: s.apiKey.trim(), ...(opts.noTimezone ? {} : { timezone: t.tz }), ...params };
-    let res: Response;
-    try {
-      res =
-        t.fmt === 'json'
-          ? await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(30_000) })
-          : await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' }, body: new URLSearchParams(payload).toString(), signal: AbortSignal.timeout(30_000) });
-    } catch (err) {
-      problems.push(`${key}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 160));
-      continue;
+    let res: Response | null = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        res =
+          t.fmt === 'json'
+            ? await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(30_000) })
+            : await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' }, body: new URLSearchParams(payload).toString(), signal: AbortSignal.timeout(30_000) });
+      } catch (err) {
+        if (attempt < maxRetries) {
+          await sleep(lystlocRetryDelayMs(attempt, undefined, undefined, now()));
+          continue;
+        }
+        problems.push(`${key}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 160));
+        res = null;
+        break;
+      }
+      if (res.status === 429 || res.status >= 500) {
+        const requestedWait = parseRetryAfterMs(res.headers?.get?.('retry-after'), now());
+        if (requestedWait !== null && requestedWait > 30_000) {
+          // Never shorten a provider cooldown > 30s into an early retry.
+          endpointCooldownUntil.set(scopeKey, { endpoint: endpointKey, until: now() + requestedWait, reason: `HTTP ${res.status} Retry-After` });
+          throw new LystlocError(`Lystloc endpoint ${endpointKey} requested cooldown for ${Math.round(requestedWait / 1000)}s (HTTP ${res.status}).`);
+        }
+        if (attempt < maxRetries) {
+          await sleep(lystlocRetryDelayMs(attempt, res.headers?.get?.('retry-after'), undefined, now()));
+          continue;
+        }
+      }
+      break;
     }
+    if (!res) continue;
     let body: Body | null;
     try {
       body = (await res.json()) as Body | null;
@@ -90,13 +187,19 @@ export async function lystlocPost(
       // "No records" is an answer, not a format problem
       if (/no (record|data|customer|contact)|not found/i.test(m) && res.ok) {
         workingFormat = t;
+        endpointCooldownUntil.delete(scopeKey);
         return { response: [], meta: null, format: key };
       }
       problems.push(`${key}: ${m}`.slice(0, 160));
+      if (isLystlocAuthError(m)) {
+        endpointCooldownUntil.set(scopeKey, { endpoint: endpointKey, until: now() + AUTH_COOLDOWN_MS, reason: 'API key rejected' });
+        break; // never hammer Lystloc with a rejected key
+      }
       if (/invalid input/i.test(m) && !opts.noTimezone) workingFormat = t; // JSON was read; the fields were refused
       continue;
     }
     if (!opts.noTimezone) workingFormat = t;
+    endpointCooldownUntil.delete(scopeKey);
     return { response: body!.response ?? [], meta: body!.meta ?? null, format: key };
   }
   // Never echo the key back

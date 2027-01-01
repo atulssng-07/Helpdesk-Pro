@@ -10,8 +10,14 @@
 param(
   [switch]$NonInteractive,
   [switch]$LibraryOnly,
-  [switch]$FixtureOnly
+  [switch]$FixtureOnly,
+  [switch]$BrowserOnly
 )
+
+$_e2eNonInteractive = [bool]$NonInteractive
+$_e2eLibraryOnly = [bool]$LibraryOnly
+$_e2eFixtureOnly = [bool]$FixtureOnly
+$_e2eBrowserOnly = [bool]$BrowserOnly
 
 $ErrorActionPreference = 'Stop'
 
@@ -130,12 +136,16 @@ function Invoke-WithScopedEnv {
   }
 }
 
-if ($LibraryOnly) { return }
+if ($_e2eLibraryOnly) { return }
 
-$Worktree = 'C:\projects\helpdesk-pro.worktrees\escalation-matrix'
+$Worktree = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path (Join-Path $Worktree 'package.json'))) {
+  throw "ABORTED: Resolved worktree '$Worktree' does not contain package.json."
+}
 Set-Location $Worktree
+Write-Host "Escalation E2E worktree: $Worktree"
 
-$resolved = Resolve-IsolatedTestDatabaseUrl -CandidateTestUrl $env:TEST_DATABASE_URL -NonInteractive:$NonInteractive
+$resolved = Resolve-IsolatedTestDatabaseUrl -CandidateTestUrl $env:TEST_DATABASE_URL -NonInteractive:$_e2eNonInteractive
 $dbUrl = $resolved.Url
 Write-Host "Using approved isolated DB config (source: $($resolved.Source); host: 127.0.0.1:5432; db: helpdesk_escalation_test; role: helpdesk_escalation_test)."
 
@@ -199,7 +209,7 @@ Invoke-WithScopedEnv -Overrides $childOverrides -Action {
   $script:seedDb = $seed.database
   Write-Host "Seeded database: $($seed.database)"
 
-  if ($FixtureOnly) {
+  if ($_e2eFixtureOnly) {
     $script:e2eExit = 0
     $script:dbExit = 0
     Write-Host 'FixtureOnly mode succeeded (browser server not started).'
@@ -240,8 +250,8 @@ Invoke-WithScopedEnv -Overrides $childOverrides -Action {
     Invoke-WithScopedEnv -Overrides $e2eEnv -Action {
       # Clear stale screenshots from previous runs so screenshotCount reflects ONLY this run
       Get-ChildItem -Path 'verification/escalations' -Filter '*.png' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-      Write-Host 'Running Playwright E2E suite...'
-      npm.cmd run test:e2e
+      Write-Host 'Running Playwright Escalation Matrix E2E suite...'
+      npx.cmd playwright test tests/e2e/escalation-matrix.spec.ts
       $script:e2eExit = $LASTEXITCODE
     }
   } finally {
@@ -251,9 +261,14 @@ Invoke-WithScopedEnv -Overrides $childOverrides -Action {
     }
   }
 
-  Write-Host 'Running targeted PostgreSQL regression after server shutdown...'
-  npx.cmd vitest run --project db server/tests/escalation-e2e-seed-db.test.ts server/tests/escalation-phase52-db.test.ts server/tests/escalation-phase5-db.test.ts server/tests/escalation-phase4-db.test.ts server/tests/escalation-engine-db.test.ts server/tests/escalation-db.test.ts server/tests/error-logs.test.ts --fileParallelism=false
-  $script:dbExit = $LASTEXITCODE
+  if ($_e2eBrowserOnly) {
+    Write-Host 'BrowserOnly mode - skipping duplicate targeted PostgreSQL regression.'
+    $script:dbExit = 0
+  } else {
+    Write-Host 'Running targeted PostgreSQL regression after server shutdown...'
+    npx.cmd vitest run --project db server/tests/escalation-e2e-seed-db.test.ts server/tests/escalation-phase52-db.test.ts server/tests/escalation-phase5-db.test.ts server/tests/escalation-phase4-db.test.ts server/tests/escalation-engine-db.test.ts server/tests/escalation-db.test.ts server/tests/error-logs.test.ts --fileParallelism=false
+    $script:dbExit = $LASTEXITCODE
+  }
 }
 
 New-Item -ItemType Directory -Force -Path 'verification/escalations' | Out-Null
@@ -261,11 +276,12 @@ $shotCount = (Get-ChildItem -Path 'verification/escalations' -Filter '*.png' -Er
 $overallStatus = if ($e2eExit -eq 0 -and $dbExit -eq 0) { 'PASSED' } else { 'FAILED' }
 $summary = [ordered]@{
   executedAt = (Get-Date).ToString('o')
-  mode = if ($FixtureOnly) { 'FixtureOnly' } else { 'Full' }
+  worktree = $Worktree
+  mode = if ($_e2eFixtureOnly) { 'FixtureOnly' } elseif ($_e2eBrowserOnly) { 'BrowserOnly' } else { 'Full' }
   status = $overallStatus
   database = $seedDb
-  playwrightExitCode = if ($FixtureOnly) { $null } else { $e2eExit }
-  targetedDbExitCode = if ($FixtureOnly) { $null } else { $dbExit }
+  playwrightExitCode = if ($_e2eFixtureOnly) { $null } else { $e2eExit }
+  targetedDbExitCode = if ($_e2eFixtureOnly -or $_e2eBrowserOnly) { $null } else { $dbExit }
   screenshotCount = $shotCount
   screenshotsDir = 'verification/escalations'
 }
