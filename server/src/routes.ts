@@ -10,6 +10,7 @@ import { commandCentre } from './dashboard/command.service.js';
 import { getDirectorFilters, getDirectorOverview } from './dashboard/director.service.js';
 import { getCallAttributionAudit, getRunoBusinessIntelligence, upsertCallAttribution } from './dashboard/runo-bi.service.js';
 import { getFinancialIntelligence } from './dashboard/financial-bi.service.js';
+import { getEngineerIntelligence } from './dashboard/engineer-bi.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
@@ -1158,6 +1159,11 @@ export function apiRoutes(
     res.setHeader('Cache-Control', 'no-store');
     const liveSyncEnabled = process.env.ERPNEXT_FINANCE_SYNC_ENABLED === 'true';
     res.json(await getFinancialIntelligence(db, dashCtx(req), req.query as Record<string, unknown>, { liveSyncEnabled }));
+  });
+  // Phase 4 — Engineer & Service Performance Intelligence (extends Engineer 360°, local PG only)
+  api.get('/director/engineer-intelligence', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getEngineerIntelligence(db, dashCtx(req), req.query as Record<string, unknown>));
   });
   api.get('/dashboard/:key', async (req, res) => {
     const key = String(req.params.key);

@@ -10,6 +10,7 @@ import { api, ApiError, todayIST } from '../../api';
 import { BarList, Card } from '../Home';
 import { RunoIntelligencePanel } from './RunoIntelligencePanel';
 import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
+import { EngineerIntelligencePanel } from './EngineerIntelligencePanel';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -601,6 +602,16 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
             to={to}
             customerId={customerId}
             department={department}
+          />
+
+          {/* Phase 4 — Engineer & Service Performance Intelligence */}
+          <EngineerIntelligencePanel
+            preset={preset}
+            from={from}
+            to={to}
+            department={department}
+            branch={branch}
+            engineerId={engineerId}
           />
         </>
       )}
