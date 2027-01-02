@@ -13,6 +13,7 @@ import { getFinancialIntelligence } from './dashboard/financial-bi.service.js';
 import { getEngineerIntelligence } from './dashboard/engineer-bi.service.js';
 import { appealScorecardReview, approveKpiTemplate, createKpiTemplate, getEmployeePerformanceOverview } from './dashboard/employee-perf.service.js';
 import { approveAndPublishRecognition, createImprovementPlan, getPublicRecognitionDisplay, getRecognitionOverview, nominateRecognitionCandidate, revokeRecognition } from './dashboard/recognition-bi.service.js';
+import { createActionItem, exportActionCentreCsv, getActionCentreOverview, transitionActionItem } from './dashboard/action-centre.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
@@ -1209,6 +1210,25 @@ export function apiRoutes(
   api.post('/director/improvement-plans', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json(await createImprovementPlan(db, dashCtx(req), req.body));
+  });
+  // Phase 7 — Director Escalation, Executive Alerts & Business Action Centre
+  api.get('/director/action-centre', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getActionCentreOverview(db, dashCtx(req)));
+  });
+  api.get('/director/action-centre/export.csv', async (req, res) => {
+    const out = await exportActionCentreCsv(db, dashCtx(req));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.send(out.csv);
+  });
+  api.post('/director/action-centre/items', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json(await createActionItem(db, dashCtx(req), req.body));
+  });
+  api.post('/director/action-centre/items/:itemId/transition', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await transitionActionItem(db, dashCtx(req), id(req, 'itemId', 'Action item'), req.body));
   });
   api.get('/dashboard/:key', async (req, res) => {
     const key = String(req.params.key);

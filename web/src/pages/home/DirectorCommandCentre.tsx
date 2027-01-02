@@ -13,6 +13,7 @@ import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
 import { EngineerIntelligencePanel } from './EngineerIntelligencePanel';
 import { EmployeePerformancePanel } from './EmployeePerformancePanel';
 import { RecognitionPanel } from './RecognitionPanel';
+import { ActionCentrePanel } from './ActionCentrePanel';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -626,6 +627,9 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
 
           {/* Phase 6 — Weekly Employee Recognition & Confidential Review */}
           <RecognitionPanel />
+
+          {/* Phase 7 — Director Escalation, Executive Alerts & Business Action Centre */}
+          <ActionCentrePanel />
         </>
       )}
     </div>

@@ -1635,6 +1635,43 @@ export const employeeImprovementPlans = pgTable('employee_improvement_plans', {
   ...timestamps,
 });
 
+// ---- Director Phase 7: Executive Alerts & Business Action Centre -------------------------
+
+export const directorActionItems = pgTable('director_action_items', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  occurrenceKey: varchar('occurrence_key', { length: 160 }).notNull().unique(),
+  title: varchar('title', { length: 200 }).notNull(),
+  category: varchar('category', { length: 60 }).notNull(),
+  severity: varchar('severity', { length: 16 }).notNull().default('medium'),
+  sourceSystem: varchar('source_system', { length: 60 }).notNull(),
+  sourceRef: varchar('source_ref', { length: 120 }).notNull().default(''),
+  escalationId: bigint('escalation_id', { mode: 'number' }).references(() => escalations.id, { onDelete: 'set null' }),
+  department: varchar('department', { length: 140 }).notNull().default(''),
+  ownerUserId: integer('owner_user_id').references(() => users.id, { onDelete: 'set null' }),
+  recommendedAction: text('recommended_action').notNull().default(''),
+  dueDate: date('due_date', { mode: 'string' }),
+  status: varchar('status', { length: 24 }).notNull().default('open'),
+  verifiedFinancialImpact: numeric('verified_financial_impact', { precision: 16, scale: 2, mode: 'number' }),
+  impactKind: varchar('impact_kind', { length: 32 }).notNull().default('unavailable'),
+  confidence: varchar('confidence', { length: 12 }).notNull().default('medium'),
+  resolutionNote: text('resolution_note').notNull().default(''),
+  resolvedBy: integer('resolved_by').references(() => users.id, { onDelete: 'set null' }),
+  resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+  createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+  ...timestamps,
+});
+
+export const directorActionAudit = pgTable('director_action_audit', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  actionItemId: bigint('action_item_id', { mode: 'number' }).notNull().references(() => directorActionItems.id, { onDelete: 'cascade' }),
+  actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 40 }).notNull(),
+  note: text('note').notNull().default(''),
+  beforeJson: jsonb('before_json'),
+  afterJson: jsonb('after_json').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const employeeScoreAudit = pgTable('employee_score_audit', {
   id: bigserial('id', { mode: 'number' }).primaryKey(),
   entityType: varchar('entity_type', { length: 30 }).notNull(),
