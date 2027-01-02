@@ -40,6 +40,7 @@ import { Logo, useBranding } from '../branding';
 import { SETTINGS_SECTIONS } from '../pages/settings/sections';
 import { Bell } from './Bell';
 import { ErrorBoundary, ErrorCenter } from './ErrorCenter';
+import { DIRECTOR_NAV_GROUPS, directorHref } from '../pages/home/director-ui/directorNav';
 
 type Item = { to: string; label: string; icon: LucideIcon; show: (u: User) => boolean; end?: boolean };
 type Group = { title: string; items: Item[] };
@@ -132,14 +133,20 @@ const CALL_SUBMENU: { to: string; label: string; end?: boolean; adminOnly?: bool
 
 export function Shell({ children }: { children: ReactNode }) {
   const { user, setUser } = useAuth();
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const navigate = useNavigate();
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
   const inCalls = pathname === '/call-management' || pathname.startsWith('/call-management/');
+  const sp = new URLSearchParams(search);
+  const inDirector = pathname === '/home' && sp.get('view') === 'director';
+  const activeDirectorPage = sp.get('page') || 'overview';
+  const canSeeDirector = !!(user && !user.engineerId && (user.isAdmin || user.roles.includes('Director')));
   const [callsOpen, setCallsOpen] = useState(inCalls);
+  const [directorOpen, setDirectorOpen] = useState(inDirector);
   useEffect(() => { if (inCalls) setCallsOpen(true); }, [inCalls]);
-  useEffect(() => setMobileOpen(false), [pathname]);
+  useEffect(() => { if (inDirector) setDirectorOpen(true); }, [inDirector]);
+  useEffect(() => setMobileOpen(false), [pathname, search]);
 
   const toggle = () =>
     setCollapsed((c) => {
@@ -169,6 +176,42 @@ export function Shell({ children }: { children: ReactNode }) {
           <Logo dark height={collapsed ? 30 : 26} compact={collapsed} />
         </Link>
         <nav className="sidebar-nav">
+          {canSeeDirector && (
+            <div className="sidebar-group">
+              {!collapsed && <div className="sidebar-title">Director Suite</div>}
+              <div className="sidebar-expand">
+                <button
+                  type="button"
+                  className={`sidebar-parent${inDirector ? ' active-parent' : ''}`}
+                  aria-expanded={directorOpen}
+                  title={collapsed ? 'Director Suite (17 Dashboards)' : undefined}
+                  onClick={() => (collapsed ? navigate(directorHref('overview')) : setDirectorOpen((o) => !o))}
+                >
+                  <LayoutDashboard size={18} strokeWidth={1.8} aria-hidden="true" />
+                  <span>Command Centre</span>
+                  {!collapsed && (directorOpen ? <ChevronDown size={15} className="sidebar-chevron" aria-hidden="true" /> : <ChevronRight size={15} className="sidebar-chevron" aria-hidden="true" />)}
+                </button>
+                {!collapsed && directorOpen && (
+                  <div className="sidebar-subnav" role="group" aria-label="Director Suite dashboards">
+                    {DIRECTOR_NAV_GROUPS.map((dg) => (
+                      <div key={dg.title}>
+                        <div className="sidebar-subnav-group-label">{dg.title}</div>
+                        {dg.items.map((item) => (
+                          <Link
+                            key={item.slug}
+                            to={directorHref(item.slug)}
+                            className={inDirector && activeDirectorPage === item.slug ? 'active' : ''}
+                          >
+                            <span>{item.label}</span>
+                          </Link>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
           {groups.map((g) => (
             <div key={g.title} className="sidebar-group">
               {!collapsed && <div className="sidebar-title">{g.title}</div>}

@@ -1,19 +1,35 @@
 /**
- * Director Operational Command Centre MVP (Phase 1).
- * Extends /home via the existing dashboard switcher (?view=director).
- * All figures come strictly from local PostgreSQL read-only endpoints.
+ * Phase 8A — Director Command Centre (17 Dedicated Dashboards).
+ * Executive Overview is the default Director landing page (?view=director).
+ * Individual dashboards open via ?view=director&page=<slug> from the grouped
+ * collapsible navy sidebar or clickable KPI cards.
+ *
+ * Strictly local PostgreSQL read-only APIs — zero hardcoded business figures.
  */
-import { RefreshCw, ShieldAlert, X } from 'lucide-react';
+import { ArrowRight, ShieldAlert, X } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { api, ApiError, todayIST } from '../../api';
-import { BarList, Card } from '../Home';
-import { RunoIntelligencePanel } from './RunoIntelligencePanel';
-import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
-import { EngineerIntelligencePanel } from './EngineerIntelligencePanel';
-import { EmployeePerformancePanel } from './EmployeePerformancePanel';
-import { RecognitionPanel } from './RecognitionPanel';
 import { ActionCentrePanel } from './ActionCentrePanel';
+import { EmployeePerformancePanel } from './EmployeePerformancePanel';
+import { EngineerIntelligencePanel } from './EngineerIntelligencePanel';
+import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
+import { RecognitionPanel } from './RecognitionPanel';
+import { RunoIntelligencePanel } from './RunoIntelligencePanel';
+import { directorHref, getDirectorDashboard, type DirectorPageSlug } from './director-ui/directorNav';
+import {
+  ChartContainer,
+  DataFreshnessBadge,
+  DIR_COLORS,
+  DirectorDataTable,
+  DirectorPageHeader,
+  DirectorStateBanner,
+  InteractiveBarChart,
+  InteractiveLineChart,
+  KpiMetricCard,
+  StatusPill,
+  deltaPct,
+} from './director-ui/DirectorUI';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -84,6 +100,12 @@ type Overview = {
   scoringGovernance: { employeeWeightsApproved: boolean; note: string };
 };
 
+type ActionSummary = {
+  hierarchyV2: { l1: number; l2: number; l3: number };
+  liveAlerts: { key: string; title: string; count: number; severity: string; source: string; link: string }[];
+  items: { id: number; status: string }[];
+};
+
 const PRESETS: { key: Preset; label: string }[] = [
   { key: 'today', label: 'Today' },
   { key: 'yesterday', label: 'Yesterday' },
@@ -94,117 +116,36 @@ const PRESETS: { key: Preset; label: string }[] = [
   { key: 'custom', label: 'Custom' },
 ];
 
-// Accessible CVD-safe series colors
-const BLUE = '#1d5fbf';
-const ORANGE = '#e8590c';
-const GREEN = '#2b8a3e';
-const SLATE = '#5c5f66';
+const nice = (s: string) => s.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
 
-function SeriesSvgChart({
-  title,
-  source,
-  rangeLabel,
-  labels,
-  series,
-  unit,
-  emptyText,
-}: {
-  title: string;
-  source: string;
-  rangeLabel: string;
-  labels: string[];
-  series: { name: string; color: string; values: number[] }[];
-  unit: string;
-  emptyText: string;
-}) {
-  const maxVal = Math.max(1, ...series.flatMap((s) => s.values));
-  const hasData = series.some((s) => s.values.some((v) => v > 0));
-  const W = 560;
-  const H = 180;
-  const padL = 34;
-  const padR = 12;
-  const padT = 12;
-  const padB = 26;
-  const innerW = W - padL - padR;
-  const innerH = H - padT - padB;
-  const xFor = (i: number) => (labels.length <= 1 ? padL + innerW / 2 : padL + (i / (labels.length - 1)) * innerW);
-  const yFor = (v: number) => padT + innerH - (v / maxVal) * innerH;
+export function DirectorCommandCentre({ picker }: { picker?: ReactNode } = {}) {
+  const [sp, setSp] = useSearchParams();
+  const activeNav = getDirectorDashboard(sp.get('page'));
+  const page = activeNav.slug;
 
-  return (
-    <section className="card">
-      <div className="card-head">
-        <div>
-          <h2 className="section-title">{title}</h2>
-          <p className="small muted">{rangeLabel} · {unit} · Source: {source}</p>
-        </div>
-      </div>
-      <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 8 }} className="small">
-        {series.map((s) => (
-          <span key={s.name} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ width: 10, height: 10, borderRadius: 2, background: s.color, display: 'inline-block' }} aria-hidden="true" />
-            {s.name}
-          </span>
-        ))}
-      </div>
-      {!hasData ? (
-        <p className="muted small" style={{ padding: '24px 0' }}>{emptyText}</p>
-      ) : (
-        <div style={{ overflowX: 'auto' }}>
-          <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ minWidth: 320, maxHeight: 220 }} role="img" aria-label={`${title} (${unit})`}>
-            {[0, 0.5, 1].map((t) => {
-              const val = Math.round(maxVal * t);
-              const y = yFor(val);
-              return (
-                <g key={t}>
-                  <line x1={padL} x2={W - padR} y1={y} y2={y} stroke="#e9ecef" strokeWidth={1} />
-                  <text x={padL - 6} y={y + 4} textAnchor="end" fontSize="10" fill={SLATE}>{val}</text>
-                </g>
-              );
-            })}
-            {series.map((s) => {
-              const pts = s.values.map((v, i) => `${xFor(i)},${yFor(v)}`).join(' ');
-              return (
-                <g key={s.name}>
-                  <polyline fill="none" stroke={s.color} strokeWidth={2.2} points={pts} />
-                  {s.values.length <= 32 && s.values.map((v, i) => <circle key={i} cx={xFor(i)} cy={yFor(v)} r={2.5} fill={s.color} />)}
-                </g>
-              );
-            })}
-            {labels.length > 0 && (
-              <>
-                <text x={padL} y={H - 6} fontSize="10" fill={SLATE}>{labels[0]}</text>
-                {labels.length > 2 && <text x={padL + innerW / 2} y={H - 6} textAnchor="middle" fontSize="10" fill={SLATE}>{labels[Math.floor(labels.length / 2)]}</text>}
-                <text x={W - padR} y={H - 6} textAnchor="end" fontSize="10" fill={SLATE}>{labels[labels.length - 1]}</text>
-              </>
-            )}
-          </svg>
-        </div>
-      )}
-    </section>
-  );
-}
+  const preset = (sp.get('preset') as Preset) || 'this_month';
+  const from = sp.get('from') || todayIST();
+  const to = sp.get('to') || todayIST();
+  const department = sp.get('department') || '';
+  const branch = sp.get('branch') || '';
+  const engineerId = sp.get('engineerId') || '';
+  const customerId = sp.get('customerId') || '';
+  const categoryId = sp.get('categoryId') || '';
 
-export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
-  const [params, setParams] = useSearchParams();
   const [filters, setFilters] = useState<FilterOptions | null>(null);
   const [data, setData] = useState<Overview | null>(null);
+  const [actions, setActions] = useState<ActionSummary | null>(null);
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refreshTick, setRefreshTick] = useState(0);
 
-  const preset = (params.get('preset') as Preset) || 'this_month';
-  const from = params.get('from') ?? '';
-  const to = params.get('to') ?? '';
-  const department = params.get('department') ?? '';
-  const branch = params.get('branch') ?? '';
-  const engineerId = params.get('engineerId') ?? '';
-  const customerId = params.get('customerId') ?? '';
-  const categoryId = params.get('categoryId') ?? '';
-
-  const qs = useMemo(() => {
+  const query = useMemo(() => {
     const q = new URLSearchParams();
     q.set('preset', preset);
-    if (preset === 'custom' && from) q.set('from', from);
-    if (preset === 'custom' && to) q.set('to', to);
+    if (preset === 'custom') {
+      q.set('from', from);
+      q.set('to', to);
+    }
     if (department) q.set('department', department);
     if (branch) q.set('branch', branch);
     if (engineerId) q.set('engineerId', engineerId);
@@ -213,423 +154,551 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
     return q.toString();
   }, [preset, from, to, department, branch, engineerId, customerId, categoryId]);
 
-  const set = (patch: Record<string, string>) => {
-    const next = new URLSearchParams(params);
+  const setParam = (key: string, value: string) => {
+    const next = new URLSearchParams(sp);
     next.set('view', 'director');
-    for (const [k, v] of Object.entries(patch)) {
-      if (v) next.set(k, v);
-      else next.delete(k);
-    }
-    setParams(next, { replace: true });
+    if (value) next.set(key, value);
+    else next.delete(key);
+    setSp(next, { replace: true });
+  };
+
+  const clearFilters = () => {
+    const next = new URLSearchParams();
+    next.set('view', 'director');
+    if (page !== 'overview') next.set('page', page);
+    next.set('preset', 'this_month');
+    setSp(next, { replace: true });
   };
 
   useEffect(() => {
-    api<FilterOptions>('GET', '/director/filters').then(setFilters).catch(() => undefined);
+    api<FilterOptions>('GET', '/director/filters')
+      .then(setFilters)
+      .catch(() => undefined);
   }, []);
 
-  const load = () => {
-    if (preset === 'custom' && (!from || !to)) return;
-    setBusy(true);
-    api<Overview>('GET', `/director/overview?${qs}`)
-      .then((d) => {
-        setData(d);
-        setError('');
-      })
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'Could not load Director Command Centre.'))
-      .finally(() => setBusy(false));
-  };
-
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [qs]);
+    let active = true;
+    setLoading(true);
+    setError('');
+    Promise.all([
+      api<Overview>('GET', `/director/overview?${query}`),
+      api<ActionSummary>('GET', '/director/action-centre').catch(() => null),
+    ])
+      .then(([ov, ac]) => {
+        if (!active) return;
+        setData(ov);
+        setActions(ac);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof ApiError ? err.message : 'Unable to load Director dashboard.');
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [query, refreshTick]);
 
-  const today = todayIST();
+  const activeExtra = useMemo(() => {
+    const o: Record<string, string | undefined> = { preset };
+    if (preset === 'custom') {
+      o.from = from;
+      o.to = to;
+    }
+    if (department) o.department = department;
+    if (branch) o.branch = branch;
+    if (engineerId) o.engineerId = engineerId;
+    if (customerId) o.customerId = customerId;
+    if (categoryId) o.categoryId = categoryId;
+    return o;
+  }, [preset, from, to, department, branch, engineerId, customerId, categoryId]);
+
+  const linkTo = (slug: DirectorPageSlug) => directorHref(slug, activeExtra);
   const s = data?.sections;
-  const rangeText = data ? `${data.period.from} to ${data.period.to}` : '';
+  const openActionCount = actions ? actions.items.filter((i) => !['resolved', 'cancelled'].includes(i.status)).length : null;
+  const refreshedTime = data ? new Date(data.generatedAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : '';
+
+  const freshnessBadge =
+    page === 'runo-calls' || page === 'conversion-funnel' ? (
+      <DataFreshnessBadge tone="t1" label="T-1 Historical · Runo" />
+    ) : page === 'financial-overview' || page === 'receivables' || page === 'profitability' || page === 'financial-documents' ? (
+      <DataFreshnessBadge tone="cache" label="ERPNext Cache · Live Sync Disabled" />
+    ) : (
+      <DataFreshnessBadge tone="live" label={refreshedTime ? `Local PG · ${refreshedTime}` : 'Local PostgreSQL'} />
+    );
+
+  const showFilterBar = !['action-centre', 'executive-alerts', 'recognition', 'integration-health'].includes(page);
 
   return (
-    <div className="cc">
-      <div className="page-head dash-head">
-        <div>
-          <h1>Director Command Centre</h1>
-          <p className="muted">
-            Operational MVP · Local PostgreSQL only (zero live external API calls)
-            {data ? ` · Refreshed ${new Date(data.generatedAt).toLocaleTimeString('en-IN')}` : ''}
-          </p>
-        </div>
-        <div className="head-actions">
-          {picker}
-          <button type="button" className="appbar-icon cc-refresh" onClick={load} title="Refresh" aria-label="Refresh" disabled={busy}>
-            <RefreshCw size={16} className={busy ? 'spin' : ''} />
-          </button>
-        </div>
-      </div>
+    <div className="dir-shell">
+      <DirectorPageHeader
+        eyebrow={`Director Suite · ${activeNav.group}`}
+        title={activeNav.label}
+        subtitle={activeNav.subtitle}
+        freshness={freshnessBadge}
+        actions={picker}
+        onRefresh={() => setRefreshTick((t) => t + 1)}
+        refreshing={loading}
+      />
 
-      <div className="cc-filters card">
-        <div className="seg" role="group" aria-label="Period" style={{ flexWrap: 'wrap' }}>
-          {PRESETS.map((p) => (
-            <button key={p.key} type="button" className={preset === p.key ? 'on' : ''} onClick={() => set({ preset: p.key, ...(p.key !== 'custom' ? { from: '', to: '' } : { from: from || `${today.slice(0, 7)}-01`, to: to || today }) })}>
-              {p.label}
-            </button>
-          ))}
-        </div>
-        {preset === 'custom' && (
-          <>
-            <label className="inline small">From <input type="date" value={from} max={today} onChange={(e) => set({ from: e.target.value })} /></label>
-            <label className="inline small">To <input type="date" value={to} max={today} onChange={(e) => set({ to: e.target.value })} /></label>
-          </>
-        )}
-        {filters && filters.departments.length > 0 && (
-          <select value={department} onChange={(e) => set({ department: e.target.value })} aria-label="Department" title={filters.filterSupport.department}>
-            <option value="">All departments</option>
-            {filters.departments.map((d) => <option key={d} value={d}>{d}</option>)}
-          </select>
-        )}
-        {filters && filters.branches.length > 0 && (
-          <select value={branch} onChange={(e) => set({ branch: e.target.value })} aria-label="Branch" title={filters.filterSupport.branch}>
-            <option value="">All branches</option>
-            {filters.branches.map((b) => <option key={b} value={b}>{b}</option>)}
-          </select>
-        )}
-        {filters && filters.engineers.length > 0 && (
-          <select value={engineerId} onChange={(e) => set({ engineerId: e.target.value })} aria-label="Engineer" title={filters.filterSupport.engineer}>
-            <option value="">All engineers</option>
-            {filters.engineers.map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
-          </select>
-        )}
-        {filters && filters.customers.length > 0 && (
-          <select value={customerId} onChange={(e) => set({ customerId: e.target.value })} aria-label="Customer" title={filters.filterSupport.customer}>
-            <option value="">All customers</option>
-            {filters.customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </select>
-        )}
-        {filters && filters.categories.length > 0 && (
-          <select value={categoryId} onChange={(e) => set({ categoryId: e.target.value })} aria-label="Service category" title={filters.filterSupport.category}>
-            <option value="">All categories</option>
-            {filters.categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </select>
-        )}
-        {(department || branch || engineerId || customerId || categoryId || preset !== 'this_month') && (
-          <button type="button" className="link-btn small" onClick={() => setParams(new URLSearchParams({ view: 'director' }), { replace: true })}>
-            <X size={13} aria-hidden="true" /> Clear
-          </button>
-        )}
-      </div>
+      {showFilterBar && (
+        <section className="dir-filter-bar" aria-label="Global dashboard filters">
+          <div className="dir-filter-row">
+            <div className="dir-preset-group" role="group" aria-label="Date range presets">
+              {PRESETS.map((p) => (
+                <button
+                  key={p.key}
+                  type="button"
+                  className={`dir-preset-btn${preset === p.key ? ' active' : ''}`}
+                  onClick={() => setParam('preset', p.key)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            {preset === 'custom' && (
+              <>
+                <input type="date" className="dir-date-input" value={from} onChange={(e) => setParam('from', e.target.value)} aria-label="From date" />
+                <span className="small muted">to</span>
+                <input type="date" className="dir-date-input" value={to} onChange={(e) => setParam('to', e.target.value)} aria-label="To date" />
+              </>
+            )}
+            {data && (
+              <span className="small muted" style={{ marginLeft: 'auto' }}>
+                {data.period.from} → {data.period.to}
+              </span>
+            )}
+          </div>
+          {filters && (
+            <div className="dir-filter-row">
+              <select className="dir-select" value={department} onChange={(e) => setParam('department', e.target.value)} aria-label="Filter by department">
+                <option value="">All departments</option>
+                {filters.departments.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+              <select className="dir-select" value={branch} onChange={(e) => setParam('branch', e.target.value)} aria-label="Filter by branch">
+                <option value="">All branches</option>
+                {filters.branches.map((b) => <option key={b} value={b}>{b}</option>)}
+              </select>
+              <select className="dir-select" value={engineerId} onChange={(e) => setParam('engineerId', e.target.value)} aria-label="Filter by engineer">
+                <option value="">All engineers</option>
+                {filters.engineers.map((e) => <option key={e.id} value={String(e.id)}>{e.name}</option>)}
+              </select>
+              <select className="dir-select" value={customerId} onChange={(e) => setParam('customerId', e.target.value)} aria-label="Filter by customer">
+                <option value="">All customers</option>
+                {filters.customers.map((c) => <option key={c.id} value={String(c.id)}>{c.name}</option>)}
+              </select>
+              <select className="dir-select" value={categoryId} onChange={(e) => setParam('categoryId', e.target.value)} aria-label="Filter by category">
+                <option value="">All categories</option>
+                {filters.categories.map((c) => <option key={c.id} value={String(c.id)}>{c.name}</option>)}
+              </select>
+              {(department || branch || engineerId || customerId || categoryId || preset !== 'this_month') && (
+                <button type="button" className="btn btn-secondary btn-small" onClick={clearFilters}>
+                  <X size={13} aria-hidden="true" /> Clear
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
-      {error && <div className="alert alert-error" role="alert">{error}</div>}
-      {!data && !error && <div className="skeleton"><div className="sk sk-block" /></div>}
+      {error && <DirectorStateBanner kind="error" message={error} onRetry={() => setRefreshTick((t) => t + 1)} />}
 
-      {data && s && (
+      {!error && loading && !data && <DirectorStateBanner kind="loading" />}
+
+      {/* ==================================================================== */}
+      {/* 1. EXECUTIVE OVERVIEW (Default Director Landing Page)                */}
+      {/* ==================================================================== */}
+      {!error && data && s && page === 'overview' && (
         <>
-          {/* 1–5. Work Order Overview & SLA */}
-          {s.workOrders.available ? (
-            <>
-              <div className="kpi-grid cc-kpis">
-                <Card label="Work Orders Logged" value={s.workOrders.cards.total} hint={`Prev: ${s.workOrders.comparison.total}`} to={`/tickets?from=${data.period.from}&to=${data.period.to}`} />
-                <Card label="Open Complaints" value={s.workOrders.cards.open} hint="Active backlog" to="/tickets?status=open" />
-                <Card label="Pending (On Hold)" value={s.workOrders.cards.pending} tone={s.workOrders.cards.pending ? 'warn' : undefined} hint="Customer / Material" />
-                <Card label="Resolved" value={s.workOrders.cards.resolved} tone="good" hint={`Period: ${rangeText}`} />
-                <Card label="Closed" value={s.workOrders.cards.closed} hint={`Period: ${rangeText}`} />
-                <Card label="Overdue" value={s.workOrders.cards.overdue} tone={s.workOrders.cards.overdue ? 'bad' : 'good'} hint="Past SLA due date" to="/tickets?overdue=1" />
-                <Card label="SLA Achievement" value={s.workOrders.cards.slaAchievementPct === null ? '—' : `${s.workOrders.cards.slaAchievementPct}%`} hint={`${s.workOrders.cards.slaMet}/${s.workOrders.cards.slaEligible} eligible`} />
-              </div>
+          <div className="dir-kpi-grid">
+            <KpiMetricCard
+              label="Work Orders Logged"
+              value={s.workOrders.available ? s.workOrders.cards.total : null}
+              delta={s.workOrders.available ? deltaPct(s.workOrders.cards.total, s.workOrders.comparison.total) : null}
+              deltaLabel={`vs ${data.period.comparisonFrom}–${data.period.comparisonTo}`}
+              source={s.workOrders.available ? 'HelpDesk Pro PG' : undefined}
+              accent="blue"
+              to={linkTo('work-orders')}
+              linkLabel="Work Orders"
+            />
+            <KpiMetricCard
+              label="SLA Achievement"
+              value={s.workOrders.available && s.workOrders.cards.slaAchievementPct !== null ? `${s.workOrders.cards.slaAchievementPct}%` : null}
+              targetPct={s.workOrders.available ? s.workOrders.cards.slaAchievementPct : null}
+              targetLabel={s.workOrders.available ? `${s.workOrders.cards.slaMet} of ${s.workOrders.cards.slaEligible} met` : undefined}
+              source="SLA Policy Engine"
+              accent={s.workOrders.available && (s.workOrders.cards.slaAchievementPct ?? 0) >= 85 ? 'green' : 'amber'}
+              to={linkTo('sla-performance')}
+              linkLabel="SLA & Escalations"
+            />
+            <KpiMetricCard
+              label="Overdue Backlog"
+              value={s.workOrders.available ? s.workOrders.cards.overdue : null}
+              source={s.workOrders.available ? `${s.workOrders.cards.open} open · ${s.workOrders.cards.pending} pending` : undefined}
+              accent={s.workOrders.available && s.workOrders.cards.overdue > 0 ? 'red' : 'green'}
+              to={linkTo('work-orders')}
+              linkLabel="Aging"
+            />
+            <KpiMetricCard
+              label="Financial Reporting"
+              value={data.financialReadiness.authoritativeReportingEnabled ? 'Active' : 'Pending'}
+              source="ERPNext Finance Sync"
+              accent="amber"
+              to={linkTo('financial-overview')}
+              linkLabel="Sales & Profit"
+            />
+            <KpiMetricCard
+              label="Runo Calls (T-1)"
+              value={s.runoCalls.available ? s.runoCalls.summary.total : null}
+              source={s.runoCalls.available ? `${s.runoCalls.summary.incoming} in · ${s.runoCalls.summary.outgoing} out · ${s.runoCalls.summary.missed} missed` : undefined}
+              accent="blue"
+              to={linkTo('runo-calls')}
+              linkLabel="Call BI"
+            />
+            <KpiMetricCard
+              label="Customer Reach (Matched)"
+              value={s.runoCalls.available ? s.runoCalls.summary.matched : null}
+              source={s.runoCalls.available ? `${s.runoCalls.summary.ambiguous} ambig · ${s.runoCalls.summary.unmatched} unmatched` : undefined}
+              accent="green"
+              to={linkTo('conversion-funnel')}
+              linkLabel="Conversion"
+            />
+            <KpiMetricCard
+              label="Active Escalations"
+              value={s.escalations.available ? s.escalations.cards.active : null}
+              source={s.escalations.available ? `L1: ${s.escalations.cards.v2L1} · L2: ${s.escalations.cards.v2L2} · L3: ${s.escalations.cards.v2L3}` : undefined}
+              accent={s.escalations.available && s.escalations.cards.v2L3 > 0 ? 'red' : 'amber'}
+              to={linkTo('sla-performance')}
+              linkLabel="Hierarchy V2"
+            />
+            <KpiMetricCard
+              label="Open Action Items"
+              value={openActionCount}
+              source="Director Action Centre"
+              accent={openActionCount && openActionCount > 0 ? 'amber' : 'slate'}
+              to={linkTo('action-centre')}
+              linkLabel="Action Centre"
+            />
+          </div>
 
-              <div className="dash-row cc-row">
-                <SeriesSvgChart
-                  title="Work Orders Over Time"
-                  source={s.workOrders.source}
-                  rangeLabel={rangeText}
-                  unit="Work orders"
-                  labels={s.workOrders.trend.map((t) => t.day.slice(5))}
+          <div className="dir-grid-2-wide">
+            <ChartContainer
+              title="Work Orders Logged vs Resolved"
+              subtitle={`${data.period.from} → ${data.period.to}`}
+              source="HelpDesk Pro PG"
+            >
+              {s.workOrders.available ? (
+                <InteractiveLineChart
+                  labels={s.workOrders.trend.map((t) => t.day)}
                   series={[
-                    { name: 'Logged', color: BLUE, values: s.workOrders.trend.map((t) => t.logged) },
-                    { name: 'Resolved/Closed', color: ORANGE, values: s.workOrders.trend.map((t) => t.resolved) },
+                    { name: 'Logged', color: DIR_COLORS.blue, values: s.workOrders.trend.map((t) => t.logged) },
+                    { name: 'Resolved / Closed', color: DIR_COLORS.green, values: s.workOrders.trend.map((t) => t.resolved) },
                   ]}
                   emptyText="No work orders recorded in this period."
                 />
-                <SeriesSvgChart
-                  title="SLA Performance Trend"
-                  source={s.workOrders.source}
-                  rangeLabel={rangeText}
-                  unit="% SLA Met"
-                  labels={s.workOrders.trend.map((t) => t.day.slice(5))}
+              ) : (
+                <DirectorStateBanner kind="empty" message={s.workOrders.reason} />
+              )}
+            </ChartContainer>
+
+            <ChartContainer
+              title="SLA Achievement Trend"
+              subtitle={`${data.period.from} → ${data.period.to}`}
+              source="SLA Policy Engine"
+            >
+              {s.workOrders.available ? (
+                <InteractiveLineChart
+                  labels={s.workOrders.trend.map((t) => t.day)}
                   series={[
                     {
                       name: 'SLA Met %',
-                      color: GREEN,
-                      values: s.workOrders.trend.map((t) => (t.slaEligible > 0 ? Math.round((t.slaMet / t.slaEligible) * 100) : 0)),
+                      color: DIR_COLORS.teal,
+                      suffix: '%',
+                      values: s.workOrders.trend.map((t) => (t.slaEligible ? Math.round((t.slaMet / t.slaEligible) * 100) : 0)),
                     },
                   ]}
-                  emptyText="No SLA-eligible resolved work orders in this period."
+                  unit="%"
+                  emptyText="No SLA-eligible work orders in this period."
                 />
-              </div>
-
-              <div className="dash-row cc-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
-                <section className="card">
-                  <h2 className="section-title">Open / Resolved / Closed Status Distribution</h2>
-                  <p className="small muted">{rangeText} · Source: {s.workOrders.source}</p>
-                  <BarList items={s.workOrders.byStatus.map((r) => ({ label: r.status, n: r.count, to: `/tickets?status=${encodeURIComponent(r.status)}` }))} empty="No work orders match these filters." />
-                </section>
-                <section className="card">
-                  <h2 className="section-title">Overdue & Aging Backlog</h2>
-                  <p className="small muted">Open work orders by age · Source: {s.workOrders.source}</p>
-                  <BarList color={ORANGE} items={s.workOrders.agingBuckets.map((b) => ({ label: b.bucket, n: b.count }))} empty="No open backlog." />
-                </section>
-                <section className="card">
-                  <h2 className="section-title">Department Backlog Comparison</h2>
-                  <p className="small muted">Open work orders by engineer department</p>
-                  <BarList color={BLUE} items={s.workOrders.byDepartment.map((d) => ({ label: `${d.department} (${d.overdue} overdue)`, n: d.open }))} empty="No department data." />
-                </section>
-              </div>
-            </>
-          ) : (
-            <div className="card"><p className="muted small">Work Orders: {s.workOrders.reason}</p></div>
-          )}
-
-          {/* 6 & 7. Engineer Workload & Customer Feedback */}
-          <div className="dash-row cc-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
-            <section className="card">
-              <div className="card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
-                <div>
-                  <h2 className="section-title">Engineer Workload Comparison</h2>
-                  <p className="small muted">Open vs resolved work orders ({rangeText})</p>
-                </div>
-                <Link to="/performance" className="link-btn small">Performance →</Link>
-              </div>
-              {s.engineerWorkload.available ? (
-                s.engineerWorkload.items.length ? (
-                  <div style={{ overflowX: 'auto' }}>
-                    <table className="table small">
-                      <thead><tr><th>Engineer</th><th>Department</th><th>Open</th><th>Overdue</th><th>Resolved</th></tr></thead>
-                      <tbody>
-                        {s.engineerWorkload.items.map((e) => (
-                          <tr key={e.id}>
-                            <td><Link to={`/engineers/${e.id}/360`}>{e.name}</Link></td>
-                            <td>{e.department}</td>
-                            <td>{e.open}</td>
-                            <td>{e.overdue}</td>
-                            <td>{e.resolved}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : <p className="muted small">No engineers match the active filters.</p>
-              ) : <p className="muted small">{s.engineerWorkload.reason}</p>}
-              <p className="small muted" style={{ marginTop: 8 }}>{data.scoringGovernance.note}</p>
-            </section>
-
-            <section className="card">
-              <div className="card-head">
-                <div>
-                  <h2 className="section-title">Customer Feedback</h2>
-                  <p className="small muted">{rangeText}</p>
-                </div>
-                <Link to="/feedback" className="link-btn small">View all →</Link>
-              </div>
-              {s.customerFeedback.available ? (
-                <div className="kpi-grid">
-                  <Card label="Responses" value={s.customerFeedback.responses} />
-                  <Card label="Avg Rating" value={s.customerFeedback.avgRating === null ? '—' : `${s.customerFeedback.avgRating}/5`} />
-                  <Card label="Positive (4–5★)" value={s.customerFeedback.positive} tone="good" />
-                  <Card label="Low (1–2★)" value={s.customerFeedback.low} tone={s.customerFeedback.low ? 'bad' : undefined} />
-                </div>
-              ) : <p className="muted small">{s.customerFeedback.reason}</p>}
-            </section>
+              ) : (
+                <DirectorStateBanner kind="empty" message={s.workOrders.reason} />
+              )}
+            </ChartContainer>
           </div>
 
-          {/* 8. Runo Historical Call Summary (T-1) */}
-          {s.runoCalls.available ? (
-            <div className="dash-row cc-row">
-              <section className="card">
-                <div className="card-head">
-                  <div>
-                    <h2 className="section-title">Runo Historical Call Summary (T-1)</h2>
-                    <p className="small muted">{s.runoCalls.note}</p>
-                  </div>
-                  <Link to="/call-management" className="link-btn small">Call Management →</Link>
-                </div>
-                <div className="kpi-grid">
-                  <Card label="Total Calls" value={s.runoCalls.summary.total} />
-                  <Card label="Incoming" value={s.runoCalls.summary.incoming} />
-                  <Card label="Outgoing" value={s.runoCalls.summary.outgoing} />
-                  <Card label="Missed" value={s.runoCalls.summary.missed} hint="Not classified as lost sales" />
-                  <Card label="Unmatched" value={s.runoCalls.summary.unmatched} hint="Preserved for review" />
-                </div>
-              </section>
-              <SeriesSvgChart
-                title="Incoming / Outgoing / Missed Call Trends"
-                source="Local runo_call_logs (T-1)"
-                rangeLabel={rangeText}
-                unit="Calls"
-                labels={s.runoCalls.trend.map((t) => t.day.slice(5))}
-                series={[
-                  { name: 'Incoming', color: BLUE, values: s.runoCalls.trend.map((t) => t.incoming) },
-                  { name: 'Outgoing', color: GREEN, values: s.runoCalls.trend.map((t) => t.outgoing) },
-                  { name: 'Missed', color: ORANGE, values: s.runoCalls.trend.map((t) => t.missed) },
-                ]}
-                emptyText="No synced T-1 Runo call logs in this period."
-              />
-            </div>
-          ) : (
-            <div className="card"><p className="muted small">Runo Calls: {s.runoCalls.reason}</p></div>
-          )}
+          <div className="dir-grid-2">
+            <ChartContainer title="Work Order Status Distribution" subtitle="Open, resolved, and closed counts" source="HelpDesk Pro PG">
+              {s.workOrders.available ? (
+                <InteractiveBarChart
+                  items={s.workOrders.byStatus.map((r) => ({
+                    label: nice(r.status),
+                    value: r.count,
+                    color: r.status === 'resolved' || r.status === 'closed' ? DIR_COLORS.green : r.status === 'on_hold' ? DIR_COLORS.amber : DIR_COLORS.blue,
+                  }))}
+                />
+              ) : (
+                <DirectorStateBanner kind="empty" message={s.workOrders.reason} />
+              )}
+            </ChartContainer>
 
-          {/* 9, 10, 11. Attendance, Escalations V2, AMC & Warranty */}
-          <div className="dash-row cc-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))' }}>
-            <section className="card">
-              <div className="card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
-                <h2 className="section-title">Lystloc Attendance Summary</h2>
-                <Link to="/lystloc" className="link-btn small">Attendance →</Link>
-              </div>
-              {s.attendance.available ? (
-                <>
-                  <div className="kpi-grid">
-                    <Card label="Present" value={s.attendance.present} />
-                    <Card label="Checked Out" value={s.attendance.checkedOut} />
-                    <Card label="Absent" value={s.attendance.absent} />
-                    <Card label="Staff Tracked" value={s.attendance.employeesTracked} />
-                  </div>
-                  <p className="small muted" style={{ marginTop: 8 }}>{s.attendance.note}</p>
-                </>
-              ) : <p className="muted small">{s.attendance.reason}</p>}
-            </section>
+            <ChartContainer title="Department Backlog Comparison" subtitle="Active open vs overdue counts" source="HelpDesk Pro PG">
+              {s.workOrders.available ? (
+                <InteractiveBarChart
+                  items={s.workOrders.byDepartment.map((d) => ({
+                    label: d.department || 'Unassigned',
+                    value: d.open,
+                    secondary: d.overdue ? `(${d.overdue} overdue)` : undefined,
+                    color: d.overdue > 0 ? DIR_COLORS.orange : DIR_COLORS.blue,
+                  }))}
+                />
+              ) : (
+                <DirectorStateBanner kind="empty" message={s.workOrders.reason} />
+              )}
+            </ChartContainer>
+          </div>
 
-            <section className="card">
-              <div className="card-head">
-                <h2 className="section-title">Escalation Hierarchy V2 Overview</h2>
-                <Link to="/escalations" className="link-btn small">Escalations →</Link>
-              </div>
+          <div className="dir-grid-2">
+            <ChartContainer title="Runo Call Activity (T-1 Historical)" subtitle="Incoming, outgoing, and missed call trends" source="Runo Local PG">
+              {s.runoCalls.available ? (
+                <InteractiveLineChart
+                  labels={s.runoCalls.trend.map((t) => t.day)}
+                  series={[
+                    { name: 'Incoming', color: DIR_COLORS.blue, values: s.runoCalls.trend.map((t) => t.incoming) },
+                    { name: 'Outgoing', color: DIR_COLORS.green, values: s.runoCalls.trend.map((t) => t.outgoing) },
+                    { name: 'Missed', color: DIR_COLORS.orange, values: s.runoCalls.trend.map((t) => t.missed) },
+                  ]}
+                  height={195}
+                  emptyText="No T-1 Runo call records in this period."
+                />
+              ) : (
+                <DirectorStateBanner kind="empty" message={s.runoCalls.reason} />
+              )}
+            </ChartContainer>
+
+            <ChartContainer
+              title="Escalation Hierarchy V2"
+              subtitle="Day 1 Coordinator · Day 2 Manager · Day 3 Director"
+              source="Escalations V2"
+              action={<Link to={linkTo('sla-performance')} className="link-btn small">View all <ArrowRight size={12} /></Link>}
+            >
               {s.escalations.available ? (
-                <>
-                  <div className="kpi-grid">
-                    <Card label="Active" value={s.escalations.cards.active} tone={s.escalations.cards.active ? 'warn' : 'good'} />
-                    <Card label="Level 1 (Coord)" value={s.escalations.cards.v2L1} />
-                    <Card label="Level 2 (Mgr)" value={s.escalations.cards.v2L2} />
-                    <Card label="Level 3 (Dir)" value={s.escalations.cards.v2L3} tone={s.escalations.cards.v2L3 ? 'bad' : undefined} />
-                  </div>
-                  <BarList items={s.escalations.byLevel.map((l) => ({ label: `${l.level} (active)`, n: l.active }))} empty="No active escalations." />
-                </>
-              ) : <p className="muted small">{s.escalations.reason}</p>}
-            </section>
-
-            <section className="card">
-              <h2 className="section-title">AMC & Warranty Summary</h2>
-              {s.amc.available ? (
-                <>
-                  <div className="kpi-grid">
-                    <Card label="Active" value={s.amc.active} tone="good" />
-                    <Card label="Expiring ≤30d" value={s.amc.expiring30} tone={s.amc.expiring30 ? 'warn' : undefined} />
-                    <Card label="Expiring 31–60d" value={s.amc.expiring60} />
-                    <Card label="Renewed" value={s.amc.renewed} />
-                  </div>
-                  <p className="small muted" style={{ marginTop: 8 }}>{s.amc.note}</p>
-                </>
-              ) : <p className="muted small">{s.amc.reason}</p>}
-            </section>
+                <InteractiveBarChart
+                  items={[
+                    { label: 'Level 1 — Service Coordinator', value: s.escalations.cards.v2L1, color: DIR_COLORS.blue },
+                    { label: 'Level 2 — Service Manager', value: s.escalations.cards.v2L2, color: DIR_COLORS.amber },
+                    { label: 'Level 3 — Director', value: s.escalations.cards.v2L3, color: DIR_COLORS.red },
+                    { label: 'Resolved Cases', value: s.escalations.cards.resolved, color: DIR_COLORS.green },
+                  ]}
+                />
+              ) : (
+                <DirectorStateBanner kind="empty" message={s.escalations.reason} />
+              )}
+            </ChartContainer>
           </div>
 
-          {/* 12. Integration Health & Financial Readiness */}
-          <div className="dash-row cc-row">
-            <section className="card">
-              <div className="card-head">
-                <h2 className="section-title">Integration Health</h2>
-                <Link to="/sync-log" className="link-btn small">Sync Log →</Link>
-              </div>
+          {actions && actions.liveAlerts.length > 0 && (
+            <ChartContainer
+              title="Top Executive Attention Alerts"
+              subtitle="Evidence-based signals across all modules (external notifications disabled)"
+              source="Action Centre"
+              action={<Link to={linkTo('executive-alerts')} className="link-btn small">All alerts <ArrowRight size={12} /></Link>}
+            >
+              <DirectorDataTable
+                headers={['Alert', 'Count', 'Severity', 'Source', 'Action']}
+                rows={actions.liveAlerts.slice(0, 6).map((a) => [
+                  <strong>{a.title}</strong>,
+                  a.count,
+                  <StatusPill key={a.key} tone={a.severity === 'critical' ? 'bad' : a.severity === 'high' ? 'warn' : 'info'}>{a.severity}</StatusPill>,
+                  a.source,
+                  <Link key={`l-${a.key}`} to={a.link} className="link-btn small">Inspect →</Link>,
+                ])}
+              />
+            </ChartContainer>
+          )}
+        </>
+      )}
+
+      {/* 2 & 3. ACTION CENTRE & EXECUTIVE ALERTS */}
+      {(page === 'action-centre' || page === 'executive-alerts') && <ActionCentrePanel />}
+
+      {/* 4, 5, 6, 7. SALES & REVENUE (4 dedicated views backed by FinancialIntelligencePanel) */}
+      {(page === 'financial-overview' || page === 'receivables' || page === 'profitability' || page === 'financial-documents') && (
+        <FinancialIntelligencePanel preset={preset} from={from} to={to} customerId={customerId} department={department} />
+      )}
+
+      {/* 8 & 9. RUNO CALL INTELLIGENCE & CONVERSION */}
+      {(page === 'runo-calls' || page === 'conversion-funnel') && (
+        <RunoIntelligencePanel preset={preset} from={from} to={to} engineerId={engineerId} customerId={customerId} />
+      )}
+
+      {/* 10. CUSTOMER FEEDBACK */}
+      {!error && data && s && page === 'customer-feedback' && (
+        s.customerFeedback.available ? (
+          <>
+            <div className="dir-kpi-grid">
+              <KpiMetricCard label="Total Responses" value={s.customerFeedback.responses} source={s.customerFeedback.source} accent="blue" />
+              <KpiMetricCard label="Average Rating" value={s.customerFeedback.avgRating !== null ? `${s.customerFeedback.avgRating} / 5` : null} source="CSAT Surveys" accent="green" />
+              <KpiMetricCard label="Positive (4–5★)" value={s.customerFeedback.positive} source="Satisfied Customers" accent="green" />
+              <KpiMetricCard label="Low Ratings (1–2★)" value={s.customerFeedback.low} source="Follow-up Recommended" accent={s.customerFeedback.low > 0 ? 'red' : 'green'} />
+            </div>
+            <ChartContainer title="Feedback Sentiment Distribution" subtitle={`${data.period.from} → ${data.period.to}`} source={s.customerFeedback.source} action={<Link to="/feedback" className="link-btn small">Open Feedback Module →</Link>}>
+              <InteractiveBarChart
+                items={[
+                  { label: 'Positive Ratings (4–5★)', value: s.customerFeedback.positive, color: DIR_COLORS.green },
+                  { label: 'Low Ratings (1–2★)', value: s.customerFeedback.low, color: DIR_COLORS.red },
+                ]}
+              />
+            </ChartContainer>
+          </>
+        ) : <DirectorStateBanner kind="empty" message={s.customerFeedback.reason} />
+      )}
+
+      {/* 11. WORK ORDERS & BACKLOG */}
+      {!error && data && s && page === 'work-orders' && (
+        s.workOrders.available ? (
+          <>
+            <div className="dir-kpi-grid">
+              <KpiMetricCard label="Logged" value={s.workOrders.cards.total} delta={deltaPct(s.workOrders.cards.total, s.workOrders.comparison.total)} source={s.workOrders.source} accent="blue" />
+              <KpiMetricCard label="Open / Active" value={s.workOrders.cards.open} source={`${s.workOrders.cards.pending} pending on-hold`} accent="amber" />
+              <KpiMetricCard label="Resolved / Closed" value={s.workOrders.cards.resolved + s.workOrders.cards.closed} delta={deltaPct(s.workOrders.cards.resolved + s.workOrders.cards.closed, s.workOrders.comparison.resolvedOrClosed)} source="Completed Work" accent="green" />
+              <KpiMetricCard label="Overdue" value={s.workOrders.cards.overdue} source="Past SLA target" accent={s.workOrders.cards.overdue > 0 ? 'red' : 'green'} />
+            </div>
+            <ChartContainer title="Work Orders Over Time" subtitle={`${data.period.from} → ${data.period.to}`} source={s.workOrders.source}>
+              <InteractiveLineChart
+                labels={s.workOrders.trend.map((t) => t.day)}
+                series={[
+                  { name: 'Logged', color: DIR_COLORS.blue, values: s.workOrders.trend.map((t) => t.logged) },
+                  { name: 'Resolved', color: DIR_COLORS.green, values: s.workOrders.trend.map((t) => t.resolved) },
+                ]}
+              />
+            </ChartContainer>
+            <div className="dir-grid-2">
+              <ChartContainer title="Status Distribution" source={s.workOrders.source}>
+                <InteractiveBarChart items={s.workOrders.byStatus.map((r) => ({ label: nice(r.status), value: r.count, color: DIR_COLORS.blue }))} />
+              </ChartContainer>
+              <ChartContainer title="Overdue & Aging Backlog" source={s.workOrders.source}>
+                <InteractiveBarChart items={s.workOrders.agingBuckets.map((b) => ({ label: b.bucket, value: b.count, color: DIR_COLORS.orange }))} />
+              </ChartContainer>
+            </div>
+            <ChartContainer title="Department Backlog Breakdown" source={s.workOrders.source}>
+              <DirectorDataTable
+                headers={['Department', 'Open', 'Overdue', 'Resolved']}
+                rows={s.workOrders.byDepartment.map((d) => [<strong>{d.department || 'Unassigned'}</strong>, d.open, d.overdue, d.resolved])}
+              />
+            </ChartContainer>
+          </>
+        ) : <DirectorStateBanner kind="empty" message={s.workOrders.reason} />
+      )}
+
+      {/* 12. SLA & ESCALATIONS */}
+      {!error && data && s && page === 'sla-performance' && (
+        <>
+          <div className="dir-kpi-grid">
+            <KpiMetricCard label="SLA Achievement" value={s.workOrders.available && s.workOrders.cards.slaAchievementPct !== null ? `${s.workOrders.cards.slaAchievementPct}%` : null} source="SLA Policy Engine" accent="green" />
+            <KpiMetricCard label="Active Escalations" value={s.escalations.available ? s.escalations.cards.active : null} source="Escalations V2" accent="amber" />
+            <KpiMetricCard label="Level 3 (Director)" value={s.escalations.available ? s.escalations.cards.v2L3 : null} source="Day 3 Escalations" accent={s.escalations.available && s.escalations.cards.v2L3 > 0 ? 'red' : 'green'} />
+            <KpiMetricCard label="Resolved Escalations" value={s.escalations.available ? s.escalations.cards.resolved : null} source="Closed Hierarchy Cases" accent="green" />
+          </div>
+          <div className="dir-grid-2">
+            <ChartContainer title="SLA Met % Trend" subtitle={`${data.period.from} → ${data.period.to}`} source="SLA Policy Engine">
+              {s.workOrders.available ? (
+                <InteractiveLineChart
+                  labels={s.workOrders.trend.map((t) => t.day)}
+                  series={[{ name: 'SLA Met %', color: DIR_COLORS.teal, suffix: '%', values: s.workOrders.trend.map((t) => (t.slaEligible ? Math.round((t.slaMet / t.slaEligible) * 100) : 0)) }]}
+                  unit="%"
+                />
+              ) : <DirectorStateBanner kind="empty" message={s.workOrders.reason} />}
+            </ChartContainer>
+            <ChartContainer title="Escalation Hierarchy V2 Levels" source="Escalations V2" action={<Link to="/escalations" className="link-btn small">Escalation Hub →</Link>}>
+              {s.escalations.available ? (
+                <InteractiveBarChart
+                  items={[
+                    { label: 'Day 1 — Service Coordinator', value: s.escalations.cards.v2L1, color: DIR_COLORS.blue },
+                    { label: 'Day 2 — Service Manager', value: s.escalations.cards.v2L2, color: DIR_COLORS.amber },
+                    { label: 'Day 3 — Director', value: s.escalations.cards.v2L3, color: DIR_COLORS.red },
+                  ]}
+                />
+              ) : <DirectorStateBanner kind="empty" message={s.escalations.reason} />}
+            </ChartContainer>
+          </div>
+        </>
+      )}
+
+      {/* 13. AMC & WARRANTY */}
+      {!error && data && s && page === 'amc-warranty' && (
+        s.amc.available ? (
+          <>
+            <div className="dir-kpi-grid">
+              <KpiMetricCard label="Active Contracts" value={s.amc.active} source={s.amc.source} accent="green" />
+              <KpiMetricCard label="Expiring ≤30 Days" value={s.amc.expiring30} source="Immediate Renewal Focus" accent={s.amc.expiring30 > 0 ? 'red' : 'green'} />
+              <KpiMetricCard label="Expiring 31–60 Days" value={s.amc.expiring60} source="Upcoming Pipeline" accent="amber" />
+              <KpiMetricCard label="Renewed" value={s.amc.renewed} source="Retained Contracts" accent="blue" />
+            </div>
+            <ChartContainer title="AMC Renewal Pipeline" subtitle={s.amc.note} source={s.amc.source}>
+              <InteractiveBarChart
+                items={[
+                  { label: 'Active', value: s.amc.active, color: DIR_COLORS.green },
+                  { label: 'Expiring ≤30 days', value: s.amc.expiring30, color: DIR_COLORS.red },
+                  { label: 'Expiring 31–60 days', value: s.amc.expiring60, color: DIR_COLORS.amber },
+                  { label: 'Expiring 61–90 days', value: s.amc.expiring90, color: DIR_COLORS.blue },
+                  { label: 'Expired', value: s.amc.expired, color: DIR_COLORS.slate },
+                  { label: 'Renewed', value: s.amc.renewed, color: DIR_COLORS.teal },
+                ]}
+              />
+            </ChartContainer>
+          </>
+        ) : <DirectorStateBanner kind="empty" message={s.amc.reason} />
+      )}
+
+      {/* 14. ENGINEER PERFORMANCE */}
+      {page === 'engineer-performance' && (
+        <EngineerIntelligencePanel preset={preset} from={from} to={to} department={department} branch={branch} engineerId={engineerId} />
+      )}
+
+      {/* 15. EMPLOYEE SCORECARDS */}
+      {page === 'employee-scorecards' && (
+        <EmployeePerformancePanel preset={preset} from={from} to={to} department={department} />
+      )}
+
+      {/* 16. WEEKLY RECOGNITION & COACHING */}
+      {page === 'recognition' && <RecognitionPanel />}
+
+      {/* 17. INTEGRATION HEALTH */}
+      {!error && data && s && page === 'integration-health' && (
+        <>
+          <div className="dir-kpi-grid">
+            <KpiMetricCard label="Open Errors" value={s.integrationHealth.available ? s.integrationHealth.errors.openErrors : null} source="Error Logs" accent={s.integrationHealth.available && s.integrationHealth.errors.openErrors > 0 ? 'amber' : 'green'} />
+            <KpiMetricCard label="High / Critical Errors" value={s.integrationHealth.available ? s.integrationHealth.errors.criticalErrors : null} source="Needs Attention" accent={s.integrationHealth.available && s.integrationHealth.errors.criticalErrors > 0 ? 'red' : 'green'} />
+            <KpiMetricCard label="ERPNext Live Sync" value="Disabled" source="Isolated Safety Mode" accent="slate" />
+            <KpiMetricCard label="Runo Auto-Sync" value="Disabled" source="T-1 Local PG Only" accent="slate" />
+          </div>
+          <div className="dir-grid-2">
+            <ChartContainer title="Recent Sync Jobs" source="Sync Log" action={<Link to="/sync-log" className="link-btn small">Open Sync Log →</Link>}>
               {s.integrationHealth.available ? (
-                <>
-                  <div className="kpi-grid" style={{ marginBottom: 10 }}>
-                    <Card label="Open Errors" value={s.integrationHealth.errors.openErrors} tone={s.integrationHealth.errors.openErrors ? 'warn' : 'good'} />
-                    <Card label="High / Critical" value={s.integrationHealth.errors.criticalErrors} tone={s.integrationHealth.errors.criticalErrors ? 'bad' : 'good'} />
-                  </div>
-                  {s.integrationHealth.syncs.length ? (
-                    <div style={{ overflowX: 'auto' }}>
-                    <table className="table small">
-                      <thead><tr><th>Source</th><th>Entity</th><th>Status</th><th>Last Run</th></tr></thead>
-                      <tbody>
-                        {s.integrationHealth.syncs.map((x) => (
-                          <tr key={`${x.source}:${x.entity}`}>
-                            <td>{x.source}</td>
-                            <td>{x.entity}</td>
-                            <td>{x.status}</td>
-                            <td>{new Date(x.lastStartedAt).toLocaleString('en-IN')}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                    </div>
-                  ) : <p className="muted small">No sync runs recorded in this isolated environment.</p>}
-                </>
-              ) : <p className="muted small">{s.integrationHealth.reason}</p>}
-            </section>
-
-            <section className="card">
-              <div className="card-head">
-                <h2 className="section-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <ShieldAlert size={18} aria-hidden="true" /> Financial Integration Readiness
-                </h2>
-              </div>
-              <p className="small muted">
-                Authoritative financial reporting is <strong>not enabled</strong>. No unverified revenue, profit, loss, or paid/unpaid numbers are shown.
-              </p>
-              <div style={{ overflowX: 'auto', marginTop: 8 }}>
-              <table className="table small">
-                <thead><tr><th>Module</th><th>Status</th><th>Notes</th></tr></thead>
-                <tbody>
-                  {data.financialReadiness.items.map((item) => (
-                    <tr key={item.key}>
-                      <td><strong>{item.label}</strong></td>
-                      <td><span className="badge badge-amber">{item.status}</span></td>
-                      <td>{item.note}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              </div>
-            </section>
+                <DirectorDataTable
+                  headers={['Source', 'Entity', 'Status', 'Last Run']}
+                  rows={s.integrationHealth.syncs.map((x) => [
+                    x.source,
+                    x.entity,
+                    <StatusPill key={`${x.source}:${x.entity}`} tone={x.status === 'success' ? 'ok' : x.status === 'failed' ? 'bad' : 'warn'}>{x.status}</StatusPill>,
+                    new Date(x.lastStartedAt).toLocaleString('en-IN'),
+                  ])}
+                  emptyText="No sync runs recorded in this isolated environment."
+                />
+              ) : <DirectorStateBanner kind="empty" message={s.integrationHealth.reason} />}
+            </ChartContainer>
+            <ChartContainer title="Financial Integration Readiness" source="ERPNext Discovery" action={<ShieldAlert size={16} color={DIR_COLORS.amber} aria-hidden="true" />}>
+              <DirectorDataTable
+                headers={['Module', 'Status', 'Notes']}
+                rows={data.financialReadiness.items.map((item) => [
+                  <strong>{item.label}</strong>,
+                  <StatusPill key={item.key} tone="warn">{item.status}</StatusPill>,
+                  item.note,
+                ])}
+              />
+            </ChartContainer>
           </div>
-          {/* Phase 2 — Runo Business Intelligence & Customer Conversion */}
-          <RunoIntelligencePanel
-            preset={preset}
-            from={from}
-            to={to}
-            engineerId={engineerId}
-            customerId={customerId}
-          />
-
-          {/* Phase 3 — ERPNext Financial Intelligence */}
-          <FinancialIntelligencePanel
-            preset={preset}
-            from={from}
-            to={to}
-            customerId={customerId}
-            department={department}
-          />
-
-          {/* Phase 4 — Engineer & Service Performance Intelligence */}
-          <EngineerIntelligencePanel
-            preset={preset}
-            from={from}
-            to={to}
-            department={department}
-            branch={branch}
-            engineerId={engineerId}
-          />
-
-          {/* Phase 5 — Employee Performance Framework & Role-Based Scorecards */}
-          <EmployeePerformancePanel
-            preset={preset}
-            from={from}
-            to={to}
-            department={department}
-          />
-
-          {/* Phase 6 — Weekly Employee Recognition & Confidential Review */}
-          <RecognitionPanel />
-
-          {/* Phase 7 — Director Escalation, Executive Alerts & Business Action Centre */}
-          <ActionCentrePanel />
         </>
       )}
     </div>
