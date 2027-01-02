@@ -9,6 +9,7 @@ import { ticketsWorkbook } from './tickets/export.js';
 import { commandCentre } from './dashboard/command.service.js';
 import { getDirectorFilters, getDirectorOverview } from './dashboard/director.service.js';
 import { getCallAttributionAudit, getRunoBusinessIntelligence, upsertCallAttribution } from './dashboard/runo-bi.service.js';
+import { getFinancialIntelligence } from './dashboard/financial-bi.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
@@ -1151,6 +1152,12 @@ export function apiRoutes(
   api.get('/director/call-intelligence/:callId/audit', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({ items: await getCallAttributionAudit(db, dashCtx(req), id(req, 'callId', 'Runo call')) });
+  });
+  // Phase 3 — ERPNext Financial Intelligence (local PG only, live sync disabled by default)
+  api.get('/director/financial-intelligence', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const liveSyncEnabled = process.env.ERPNEXT_FINANCE_SYNC_ENABLED === 'true';
+    res.json(await getFinancialIntelligence(db, dashCtx(req), req.query as Record<string, unknown>, { liveSyncEnabled }));
   });
   api.get('/dashboard/:key', async (req, res) => {
     const key = String(req.params.key);

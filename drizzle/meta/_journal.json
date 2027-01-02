@@ -421,6 +421,13 @@
       "when": 1798702800000,
       "tag": "0059_director_call_intelligence",
       "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "7",
+      "when": 1798703400000,
+      "tag": "0060_director_financial_intelligence",
+      "breakpoints": true
     }
   ]
 }

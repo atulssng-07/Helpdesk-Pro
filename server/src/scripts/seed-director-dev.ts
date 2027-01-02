@@ -296,6 +296,38 @@ async function main() {
     }
 
     console.log('Seeded synthetic Phase 1 & Phase 2 fixtures cleanly into helpdesk_director_dev.');
+
+    // Phase 3 — Synthetic ERPNext financial documents (strictly marked SYN-*, no live ERPNext writes)
+    await pool.query(`
+      insert into erp_financial_documents (
+        doctype, docname, docstatus, is_return, status, customer_id, erp_customer, project_name, department,
+        posting_date, due_date, currency, conversion_rate, net_total, tax_total, grand_total,
+        base_net_total, base_tax_total, base_grand_total, base_outstanding_amount, cost_verified, service_classification
+      ) values
+        ('Quotation', 'SYN-QTN-001', 1, false, 'Ordered', $1, 'Himalaya Tech Parks (Synthetic)', 'Campus Net Upgrade', 'Field Service', '2026-12-08', null, 'INR', 1, 250000, 45000, 295000, 250000, 45000, 295000, 0, false, 'chargeable'),
+        ('Sales Order', 'SYN-SO-001', 1, false, 'To Bill', $1, 'Himalaya Tech Parks (Synthetic)', 'Campus Net Upgrade', 'Field Service', '2026-12-10', null, 'INR', 1, 250000, 45000, 295000, 250000, 45000, 295000, 0, false, 'chargeable'),
+        ('Sales Invoice', 'SYN-SINV-001', 1, false, 'Partly Paid', $1, 'Himalaya Tech Parks (Synthetic)', 'Campus Net Upgrade', 'Field Service', '2026-12-15', '2026-12-26', 'INR', 1, 250000, 45000, 295000, 250000, 45000, 295000, 95000, false, 'chargeable'),
+        ('Sales Invoice', 'SYN-SINV-002', 1, false, 'Paid', $2, 'Apex Healthcare (Synthetic)', 'Hospital AMC', 'HVAC & Projects', '2026-12-18', '2027-01-18', 'INR', 1, 120000, 21600, 141600, 120000, 21600, 141600, 0, false, 'amc'),
+        ('Sales Invoice', 'SYN-CN-001', 1, true, 'Return', $1, 'Himalaya Tech Parks (Synthetic)', 'Campus Net Upgrade', 'Field Service', '2026-12-20', null, 'INR', 1, -25000, -4500, -29500, -25000, -4500, -29500, 0, false, 'chargeable'),
+        ('Sales Invoice', 'SYN-CANC-001', 2, false, 'Cancelled', $1, 'Himalaya Tech Parks (Synthetic)', 'Campus Net Upgrade', 'Field Service', '2026-12-21', null, 'INR', 1, 500000, 0, 500000, 500000, 0, 500000, 500000, false, 'chargeable'),
+        ('Purchase Invoice', 'SYN-PINV-001', 1, false, 'Paid', null, 'Network Hardware Vendor (Synthetic)', 'Campus Net Upgrade', 'Field Service', '2026-12-14', null, 'INR', 1, 165000, 0, 165000, 165000, 0, 165000, 0, true, 'chargeable'),
+        ('Payment Entry', 'SYN-PE-001', 1, false, 'Submitted', $1, 'Himalaya Tech Parks (Synthetic)', '', '', '2026-12-22', null, 'INR', 1, 200000, 0, 200000, 200000, 0, 200000, 0, false, 'unclassified'),
+        ('Payment Entry', 'SYN-PE-002', 1, false, 'Submitted', $2, 'Apex Healthcare (Synthetic)', '', '', '2026-12-24', null, 'INR', 1, 141600, 0, 141600, 141600, 0, 141600, 0, false, 'unclassified')
+      on conflict (doctype, docname) do nothing;
+    `, [c1, c2]);
+    await pool.query(`
+      insert into erp_payment_allocations (payment_docname, reference_doctype, reference_name, allocated_amount_base, posting_date)
+      values
+        ('SYN-PE-001', 'Sales Invoice', 'SYN-SINV-001', 200000, '2026-12-22'),
+        ('SYN-PE-002', 'Sales Invoice', 'SYN-SINV-002', 141600, '2026-12-24')
+      on conflict (payment_docname, reference_doctype, reference_name) do nothing;
+    `);
+    await pool.query(`
+      insert into director_financial_targets (period_month, department, target_net_sales, currency, approved_by, approved_at)
+      values ('2026-12', '', 400000, 'INR', $1, now())
+      on conflict (period_month, department) do nothing;
+    `, [directorId]);
+    console.log('Seeded synthetic Phase 3 financial fixtures cleanly into helpdesk_director_dev.');
     console.log('Staging accounts created: director.stage, manager.stage, coord.stage, eng1.stage, eng2.stage');
   } finally {
     await pool.end();

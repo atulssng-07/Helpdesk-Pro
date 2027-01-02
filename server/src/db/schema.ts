@@ -1496,6 +1496,76 @@ export const directorCallAttributionAudit = pgTable('director_call_attribution_a
   index('director_call_attr_audit_call_idx').on(t.callId, t.createdAt),
 ]);
 
+// ---- Director Phase 3: ERPNext Financial Intelligence (additive, read-only cache) ---------
+
+export const ERP_FIN_DOCTYPES = ['Quotation', 'Sales Order', 'Sales Invoice', 'Payment Entry', 'Purchase Invoice'] as const;
+export type ErpFinDoctype = (typeof ERP_FIN_DOCTYPES)[number];
+
+export const erpFinancialDocuments = pgTable('erp_financial_documents', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  doctype: varchar('doctype', { length: 40 }).$type<ErpFinDoctype>().notNull(),
+  docname: varchar('docname', { length: 140 }).notNull(),
+  docstatus: integer('docstatus').notNull().default(1),
+  isReturn: boolean('is_return').notNull().default(false),
+  returnAgainst: varchar('return_against', { length: 140 }),
+  status: varchar('status', { length: 60 }).notNull().default(''),
+  customerId: bigint('customer_id', { mode: 'number' }).references(() => customers.id, { onDelete: 'set null' }),
+  erpCustomer: varchar('erp_customer', { length: 255 }).notNull().default(''),
+  projectName: varchar('project_name', { length: 140 }).notNull().default(''),
+  department: varchar('department', { length: 140 }).notNull().default(''),
+  postingDate: date('posting_date', { mode: 'string' }).notNull(),
+  dueDate: date('due_date', { mode: 'string' }),
+  currency: varchar('currency', { length: 10 }).notNull().default('INR'),
+  conversionRate: numeric('conversion_rate', { precision: 14, scale: 6, mode: 'number' }).notNull().default(1),
+  netTotal: numeric('net_total', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  taxTotal: numeric('tax_total', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  grandTotal: numeric('grand_total', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  baseNetTotal: numeric('base_net_total', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  baseTaxTotal: numeric('base_tax_total', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  baseGrandTotal: numeric('base_grand_total', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  baseOutstandingAmount: numeric('base_outstanding_amount', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  costVerified: boolean('cost_verified').notNull().default(false),
+  serviceClassification: varchar('service_classification', { length: 24 }).notNull().default('unclassified'),
+  sourceModifiedAt: timestamp('source_modified_at', { withTimezone: true }),
+  syncedAt: timestamp('synced_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('erp_fin_docs_unique').on(t.doctype, t.docname),
+  index('erp_fin_docs_type_date_idx').on(t.doctype, t.postingDate, t.docstatus),
+  index('erp_fin_docs_customer_idx').on(t.customerId, t.postingDate),
+]);
+
+export const erpPaymentAllocations = pgTable('erp_payment_allocations', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  paymentDocname: varchar('payment_docname', { length: 140 }).notNull(),
+  referenceDoctype: varchar('reference_doctype', { length: 40 }).notNull(),
+  referenceName: varchar('reference_name', { length: 140 }).notNull(),
+  allocatedAmountBase: numeric('allocated_amount_base', { precision: 16, scale: 2, mode: 'number' }).notNull().default(0),
+  postingDate: date('posting_date', { mode: 'string' }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('erp_pay_alloc_unique').on(t.paymentDocname, t.referenceDoctype, t.referenceName),
+  index('erp_pay_alloc_ref_idx').on(t.referenceDoctype, t.referenceName),
+]);
+
+export const directorFinancialTargets = pgTable('director_financial_targets', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  periodMonth: varchar('period_month', { length: 7 }).notNull(),
+  department: varchar('department', { length: 140 }).notNull().default(''),
+  targetNetSales: numeric('target_net_sales', { precision: 16, scale: 2, mode: 'number' }).notNull(),
+  currency: varchar('currency', { length: 10 }).notNull().default('INR'),
+  approvedBy: integer('approved_by').references(() => users.id, { onDelete: 'set null' }),
+  approvedAt: timestamp('approved_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const directorFinancialAudit = pgTable('director_financial_audit', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 40 }).notNull(),
+  filtersJson: jsonb('filters_json').notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 /** Manual, reviewed cross-reference; never a second employee master. */
 export const runoUserMappings = pgTable('runo_user_mappings', {
   runoUserId: varchar('runo_user_id', { length: 140 }).primaryKey(),

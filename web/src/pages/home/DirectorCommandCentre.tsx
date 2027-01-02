@@ -9,6 +9,7 @@ import { Link, useSearchParams } from 'react-router';
 import { api, ApiError, todayIST } from '../../api';
 import { BarList, Card } from '../Home';
 import { RunoIntelligencePanel } from './RunoIntelligencePanel';
+import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -591,6 +592,15 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
             to={to}
             engineerId={engineerId}
             customerId={customerId}
+          />
+
+          {/* Phase 3 — ERPNext Financial Intelligence */}
+          <FinancialIntelligencePanel
+            preset={preset}
+            from={from}
+            to={to}
+            customerId={customerId}
+            department={department}
           />
         </>
       )}
