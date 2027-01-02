@@ -1606,12 +1606,33 @@ export const employeeRecognitions = pgTable('employee_recognitions', {
   id: bigserial('id', { mode: 'number' }).primaryKey(),
   userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   awardType: varchar('award_type', { length: 60 }).notNull(),
+  category: varchar('category', { length: 60 }).notNull().default('best_engineer'),
   periodLabel: varchar('period_label', { length: 40 }).notNull(),
+  status: varchar('status', { length: 24 }).notNull().default('candidate'),
   reason: text('reason').notNull().default(''),
+  highlightsJson: jsonb('highlights_json').notNull().default({}),
   consentVerified: boolean('consent_verified').notNull().default(false),
   approvedBy: integer('approved_by').references(() => users.id, { onDelete: 'set null' }),
   publishedAt: timestamp('published_at', { withTimezone: true }),
+  revokedBy: integer('revoked_by').references(() => users.id, { onDelete: 'set null' }),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  revokeReason: text('revoke_reason').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const employeeImprovementPlans = pgTable('employee_improvement_plans', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  reviewId: bigint('review_id', { mode: 'number' }).references(() => employeeScorecardReviews.id, { onDelete: 'set null' }),
+  managerUserId: integer('manager_user_id').references(() => users.id, { onDelete: 'set null' }),
+  summary: text('summary').notNull(),
+  contributingFactors: text('contributing_factors').notNull().default(''),
+  coachingTasksJson: jsonb('coaching_tasks_json').notNull().default([]),
+  reviewDueDate: date('review_due_date', { mode: 'string' }),
+  status: varchar('status', { length: 24 }).notNull().default('open'),
+  employeeFeedback: text('employee_feedback').notNull().default(''),
+  isConfidential: boolean('is_confidential').notNull().default(true),
+  ...timestamps,
 });
 
 export const employeeScoreAudit = pgTable('employee_score_audit', {

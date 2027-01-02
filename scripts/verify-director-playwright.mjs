@@ -55,6 +55,20 @@ try {
     console.log(`[PLAYWRIGHT] ${vp.name}: saved ${filePath} | horizontalOverflow=${overflow}`);
   }
 
+  // Phase 6 — Fullscreen Office TV Recognition Display (Landscape + Portrait)
+  await page.goto(`${BASE_URL}/recognition-display`, { waitUntil: 'networkidle' });
+  for (const vp of [
+    { name: 'tv-landscape-1920x1080', width: 1920, height: 1080 },
+    { name: 'tv-portrait-1080x1920', width: 1080, height: 1920 },
+  ]) {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await page.waitForTimeout(250);
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+    const filePath = path.join(OUT_DIR, `${vp.name}.png`);
+    await page.screenshot({ path: filePath, fullPage: false });
+    console.log(`[PLAYWRIGHT] ${vp.name}: saved ${filePath} | horizontalOverflow=${overflow}`);
+  }
+
   if (errors.length) {
     console.log(`[PLAYWRIGHT] Browser errors (${errors.length}):`);
     for (const e of errors) console.log('  - ' + e);

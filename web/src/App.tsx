@@ -33,6 +33,7 @@ const TrackingSettings = lazy(() => import('./pages/tracking/Tracking').then((m)
 const LiveMap = lazy(() => import('./pages/LiveMap').then((m) => ({ default: m.LiveMap })));
 const CustomerComms = lazy(() => import('./pages/customer/CustomerComms').then((m) => ({ default: m.CustomerComms })));
 const Home = lazy(() => import('./pages/Home').then((m) => ({ default: m.Home })));
+const RecognitionDisplay = lazy(() => import('./pages/RecognitionDisplay').then((m) => ({ default: m.RecognitionDisplay })));
 const EngineerAnalytics = lazy(() => import('./pages/performance/Performance').then((m) => ({ default: m.EngineerAnalytics })));
 const PerformanceSettings = lazy(() => import('./pages/performance/Performance').then((m) => ({ default: m.PerformanceSettings })));
 const PerformanceView = lazy(() => import('./pages/performance/Performance').then((m) => ({ default: m.PerformanceView })));
@@ -326,6 +327,7 @@ export function App() {
           <Route path="/lystloc/customers" element={page(<LystlocCustomers />)} />
           <Route path="/lystloc/staff" element={page(<LystlocStaff />)} />
           <Route path="/home" element={page(<Home />)} />
+          <Route path="/recognition-display" element={page(<RecognitionDisplay />)} />
           <Route path="/settings" element={page(<SettingsHub />)} />
           <Route path="/settings/company" element={page(<CompanySettings />)} />
           <Route path="/settings/history" element={page(<HistorySettings />)} />

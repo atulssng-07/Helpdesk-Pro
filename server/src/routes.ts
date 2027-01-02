@@ -12,6 +12,7 @@ import { getCallAttributionAudit, getRunoBusinessIntelligence, upsertCallAttribu
 import { getFinancialIntelligence } from './dashboard/financial-bi.service.js';
 import { getEngineerIntelligence } from './dashboard/engineer-bi.service.js';
 import { appealScorecardReview, approveKpiTemplate, createKpiTemplate, getEmployeePerformanceOverview } from './dashboard/employee-perf.service.js';
+import { approveAndPublishRecognition, createImprovementPlan, getPublicRecognitionDisplay, getRecognitionOverview, nominateRecognitionCandidate, revokeRecognition } from './dashboard/recognition-bi.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
@@ -1183,6 +1184,31 @@ export function apiRoutes(
   api.post('/director/employee-performance/reviews/:reviewId/appeal', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(await appealScorecardReview(db, dashCtx(req), id(req, 'reviewId', 'Scorecard review'), req.body));
+  });
+  // Phase 6 — Weekly Employee Recognition, Confidential Coaching & TV Display
+  api.get('/director/recognition', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getRecognitionOverview(db, dashCtx(req)));
+  });
+  api.get('/director/recognition/display', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getPublicRecognitionDisplay(db));
+  });
+  api.post('/director/recognition/nominate', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json(await nominateRecognitionCandidate(db, dashCtx(req), req.body));
+  });
+  api.post('/director/recognition/:recognitionId/approve', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await approveAndPublishRecognition(db, dashCtx(req), id(req, 'recognitionId', 'Recognition record'), req.body));
+  });
+  api.post('/director/recognition/:recognitionId/revoke', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await revokeRecognition(db, dashCtx(req), id(req, 'recognitionId', 'Recognition record'), req.body));
+  });
+  api.post('/director/improvement-plans', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json(await createImprovementPlan(db, dashCtx(req), req.body));
   });
   api.get('/dashboard/:key', async (req, res) => {
     const key = String(req.params.key);

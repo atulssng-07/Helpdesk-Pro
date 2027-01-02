@@ -12,6 +12,7 @@ import { RunoIntelligencePanel } from './RunoIntelligencePanel';
 import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
 import { EngineerIntelligencePanel } from './EngineerIntelligencePanel';
 import { EmployeePerformancePanel } from './EmployeePerformancePanel';
+import { RecognitionPanel } from './RecognitionPanel';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -622,6 +623,9 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
             to={to}
             department={department}
           />
+
+          {/* Phase 6 — Weekly Employee Recognition & Confidential Review */}
+          <RecognitionPanel />
         </>
       )}
     </div>
