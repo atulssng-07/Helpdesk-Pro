@@ -225,6 +225,19 @@ export function getDirectorDashboard(slug: string | null | undefined): DirectorN
   return DIRECTOR_DASHBOARDS.find((d) => d.slug === slug) ?? DIRECTOR_DASHBOARDS[0];
 }
 
+export function groupForDirectorPage(slug: string | null | undefined): DirectorNavGroupTitle {
+  return getDirectorDashboard(slug).group;
+}
+
+/**
+ * Resolves the dedicated Director navigation experience purely from dynamic RBAC roles
+ * (no hardcoded usernames or user IDs). Engineers always keep their field workspace.
+ */
+export function isDirectorUser(u: { roles?: string[]; engineerId?: number | null } | null | undefined): boolean {
+  if (!u || u.engineerId) return false;
+  return !!u.roles?.includes('Director');
+}
+
 export function directorHref(slug: DirectorPageSlug, extra?: Record<string, string | undefined>) {
   const sp = new URLSearchParams();
   sp.set('view', 'director');

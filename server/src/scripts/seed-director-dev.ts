@@ -63,12 +63,14 @@ async function main() {
       return userId;
     }
 
-    // Create Admin-based Director staging account + Manager/Coordinator/Engineer accounts
-    const directorId = await ensureUser('director.stage', 'Asha Director (Staging)', 'director.stage@example.local', 'Admin');
-    await ensureUser('manager.stage', 'Vikram Manager (Staging)', 'manager.stage@example.local', 'Service Manager');
+    // Create multi-role Director + pure Admin + Manager + Coordinator + Engineer staging accounts
+    const directorId = await ensureUser('director.stage', 'Asha Director (Staging)', 'director.stage@example.local', 'Director');
+    await ensureUser('director.stage', 'Asha Director (Staging)', 'director.stage@example.local', 'Admin');
+    await ensureUser('admin.stage', 'Kiran Admin (Staging)', 'admin.stage@example.local', 'Admin');
+    await ensureUser('manager.stage', 'Vikram Manager (Staging)', 'manager.stage@example.local', 'Manager');
     await ensureUser('coord.stage', 'Priya Coordinator (Staging)', 'coord.stage@example.local', 'Service Coordinator');
-    const engUser1 = await ensureUser('eng1.stage', 'Rohan Engineer (Staging)', 'eng1.stage@example.local', 'Field Engineer');
-    const engUser2 = await ensureUser('eng2.stage', 'Meera Engineer (Staging)', 'eng2.stage@example.local', 'Field Engineer');
+    const engUser1 = await ensureUser('eng1.stage', 'Rohan Engineer (Staging)', 'eng1.stage@example.local', 'Engineer');
+    const engUser2 = await ensureUser('eng2.stage', 'Meera Engineer (Staging)', 'eng2.stage@example.local', 'Engineer');
 
     // Ensure engineers with department & branch
     const eng1Exists = await pool.query(`select 1 from engineers where erpnext_employee_id = 'EMP-DIR-001' limit 1`);

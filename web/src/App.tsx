@@ -2,6 +2,7 @@ import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useS
 import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { api, ApiError, type Action, type Doctype, type User } from './api';
 import { BrandingProvider } from './branding';
+import { isDirectorUser } from './pages/home/director-ui/directorNav';
 // The app frame (menu, header, search) loads after login, not on the login page
 const Shell = lazy(() => import('./components/Shell').then((m) => ({ default: m.Shell })));
 
@@ -116,10 +117,11 @@ type Auth = { user: User | null; setUser: (u: User | null) => void; expired?: bo
 const AuthContext = createContext<Auth>({ user: null, setUser: () => undefined });
 export const useAuth = () => useContext(AuthContext);
 
-/** Where a user lands after login: engineers on My Jobs, others on Tickets / Call Planner. */
+/** Where a user lands after login: Director on Executive Overview, engineers on My Jobs, others on Tickets / Call Planner. */
 export function homeFor(user: User | null) {
   if (!user) return '/login';
   if (user.engineerId) return '/my-jobs';
+  if (isDirectorUser(user)) return '/home?view=director';
   // Dashboards: anyone who reads calls, tickets, AMC or engineers
   if (user.perms.Ticket?.report || user.perms['Service Call']?.report || user.perms['AMC Contract']?.report || user.perms.Engineer?.report) return '/home';
   if (user.perms['Service Call']?.read) return '/planner';

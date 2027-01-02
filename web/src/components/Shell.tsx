@@ -40,7 +40,7 @@ import { Logo, useBranding } from '../branding';
 import { SETTINGS_SECTIONS } from '../pages/settings/sections';
 import { Bell } from './Bell';
 import { ErrorBoundary, ErrorCenter } from './ErrorCenter';
-import { DIRECTOR_NAV_GROUPS, directorHref } from '../pages/home/director-ui/directorNav';
+import { DIRECTOR_NAV_GROUPS, directorHref, groupForDirectorPage, isDirectorUser, type DirectorNavGroupTitle } from '../pages/home/director-ui/directorNav';
 
 type Item = { to: string; label: string; icon: LucideIcon; show: (u: User) => boolean; end?: boolean };
 type Group = { title: string; items: Item[] };
@@ -141,12 +141,31 @@ export function Shell({ children }: { children: ReactNode }) {
   const sp = new URLSearchParams(search);
   const inDirector = pathname === '/home' && sp.get('view') === 'director';
   const activeDirectorPage = sp.get('page') || 'overview';
-  const canSeeDirector = !!(user && !user.engineerId && (user.isAdmin || user.roles.includes('Director')));
+  const directorMode = isDirectorUser(user);
   const [callsOpen, setCallsOpen] = useState(inCalls);
-  const [directorOpen, setDirectorOpen] = useState(inDirector);
+  const [opsOpen, setOpsOpen] = useState(false);
+  const [openDirGroups, setOpenDirGroups] = useState<Record<DirectorNavGroupTitle, boolean>>(() => {
+    const activeGrp = inDirector ? groupForDirectorPage(activeDirectorPage) : 'Executive';
+    return {
+      Executive: true,
+      'Sales & Revenue': activeGrp === 'Sales & Revenue',
+      'Customer & Calls': activeGrp === 'Customer & Calls',
+      'Service Operations': activeGrp === 'Service Operations',
+      'People & Performance': activeGrp === 'People & Performance',
+      'Platform & Governance': activeGrp === 'Platform & Governance',
+    };
+  });
   useEffect(() => { if (inCalls) setCallsOpen(true); }, [inCalls]);
-  useEffect(() => { if (inDirector) setDirectorOpen(true); }, [inDirector]);
+  useEffect(() => {
+    if (inDirector) {
+      const grp = groupForDirectorPage(activeDirectorPage);
+      setOpenDirGroups((prev) => (prev[grp] ? prev : { ...prev, [grp]: true }));
+    }
+  }, [inDirector, activeDirectorPage]);
   useEffect(() => setMobileOpen(false), [pathname, search]);
+  const toggleDirGroup = (title: DirectorNavGroupTitle) => {
+    setOpenDirGroups((prev) => ({ ...prev, [title]: !prev[title] }));
+  };
 
   const toggle = () =>
     setCollapsed((c) => {
@@ -176,43 +195,93 @@ export function Shell({ children }: { children: ReactNode }) {
           <Logo dark height={collapsed ? 30 : 26} compact={collapsed} />
         </Link>
         <nav className="sidebar-nav">
-          {canSeeDirector && (
-            <div className="sidebar-group">
-              {!collapsed && <div className="sidebar-title">Director Suite</div>}
-              <div className="sidebar-expand">
-                <button
-                  type="button"
-                  className={`sidebar-parent${inDirector ? ' active-parent' : ''}`}
-                  aria-expanded={directorOpen}
-                  title={collapsed ? 'Director Suite (17 Dashboards)' : undefined}
-                  onClick={() => (collapsed ? navigate(directorHref('overview')) : setDirectorOpen((o) => !o))}
-                >
-                  <LayoutDashboard size={18} strokeWidth={1.8} aria-hidden="true" />
-                  <span>Command Centre</span>
-                  {!collapsed && (directorOpen ? <ChevronDown size={15} className="sidebar-chevron" aria-hidden="true" /> : <ChevronRight size={15} className="sidebar-chevron" aria-hidden="true" />)}
-                </button>
-                {!collapsed && directorOpen && (
-                  <div className="sidebar-subnav" role="group" aria-label="Director Suite dashboards">
-                    {DIRECTOR_NAV_GROUPS.map((dg) => (
-                      <div key={dg.title}>
-                        <div className="sidebar-subnav-group-label">{dg.title}</div>
-                        {dg.items.map((item) => (
-                          <Link
-                            key={item.slug}
-                            to={directorHref(item.slug)}
-                            className={inDirector && activeDirectorPage === item.slug ? 'active' : ''}
-                          >
-                            <span>{item.label}</span>
-                          </Link>
-                        ))}
-                      </div>
-                    ))}
+          {directorMode ? (
+            <>
+              {DIRECTOR_NAV_GROUPS.map((dg) => {
+                const isOpen = collapsed ? false : !!openDirGroups[dg.title];
+                const hasActive = inDirector && dg.items.some((i) => i.slug === activeDirectorPage);
+                return (
+                  <div key={dg.title} className="sidebar-group">
+                    {!collapsed && (
+                      <button
+                        type="button"
+                        className={`dir-nav-group-btn${hasActive ? ' active' : ''}`}
+                        aria-expanded={isOpen}
+                        onClick={() => toggleDirGroup(dg.title)}
+                      >
+                        <span>{dg.title}</span>
+                        {isOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                      </button>
+                    )}
+                    {(collapsed || isOpen) &&
+                      dg.items.map((item) => (
+                        <Link
+                          key={item.slug}
+                          to={directorHref(item.slug)}
+                          title={collapsed ? item.label : undefined}
+                          className={`dir-nav-link${inDirector && activeDirectorPage === item.slug ? ' active' : ''}`}
+                        >
+                          <item.icon size={16} strokeWidth={1.8} aria-hidden="true" />
+                          {!collapsed && <span>{item.label}</span>}
+                        </Link>
+                      ))}
                   </div>
+                );
+              })}
+
+              {/* Single collapsible Operational Workspace for authorized modules (no duplicate clutter) */}
+              <div className="dir-ops-divider" />
+              <div className="sidebar-group">
+                {!collapsed && (
+                  <button
+                    type="button"
+                    className={`dir-nav-group-btn${!inDirector ? ' active' : ''}`}
+                    aria-expanded={opsOpen}
+                    onClick={() => setOpsOpen((o) => !o)}
+                  >
+                    <span>Operational Workspace</span>
+                    {opsOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                  </button>
+                )}
+                {!collapsed && opsOpen && (
+                  <>
+                    {read(user, 'Ticket') && (
+                      <NavLink to="/tickets" className="dir-nav-link"><ClipboardList size={15} /><span>Work Orders</span></NavLink>
+                    )}
+                    {read(user, 'Customer') && (
+                      <NavLink to="/customers" className="dir-nav-link"><Building2 size={15} /><span>Customers</span></NavLink>
+                    )}
+                    {read(user, 'Site') && (
+                      <NavLink to="/sites" className="dir-nav-link"><MapPin size={15} /><span>Sites</span></NavLink>
+                    )}
+                    {read(user, 'Asset') && (
+                      <NavLink to="/assets" className="dir-nav-link"><HardDrive size={15} /><span>Assets</span></NavLink>
+                    )}
+                    {read(user, 'Engineer') && (
+                      <NavLink to="/engineers" className="dir-nav-link"><HardHat size={15} /><span>Engineers</span></NavLink>
+                    )}
+                    {read(user, 'Attendance') && (
+                      <NavLink to="/lystloc" className="dir-nav-link"><UserCheck size={15} /><span>Attendance</span></NavLink>
+                    )}
+                    {read(user, 'Call Management') && (
+                      <NavLink to="/call-management" className="dir-nav-link"><PhoneCall size={15} /><span>Call Management</span></NavLink>
+                    )}
+                    {(user.isAdmin || !!user.perms.Escalation?.read) && (
+                      <NavLink to="/escalations" className="dir-nav-link"><ShieldAlert size={15} /><span>Escalations</span></NavLink>
+                    )}
+                    {(user.isAdmin || user.roles.includes('Director') || user.roles.includes('Manager')) && (
+                      <NavLink to="/system/error-logs" className="dir-nav-link"><ShieldAlert size={15} /><span>Error Logs</span></NavLink>
+                    )}
+                    {canSeeSettings(user) && (
+                      <NavLink to="/settings" className="dir-nav-link"><Settings size={15} /><span>Settings</span></NavLink>
+                    )}
+                  </>
                 )}
               </div>
-            </div>
-          )}
-          {groups.map((g) => (
+            </>
+          ) : (
+            <>
+              {groups.map((g) => (
             <div key={g.title} className="sidebar-group">
               {!collapsed && <div className="sidebar-title">{g.title}</div>}
               {g.items.map((i) => (
@@ -264,6 +333,8 @@ export function Shell({ children }: { children: ReactNode }) {
                 <span>Settings</span>
               </NavLink>
             </div>
+          )}
+            </>
           )}
         </nav>
         <button type="button" className="nav-collapse" onClick={toggle} aria-label={collapsed ? 'Expand menu' : 'Collapse menu'} title={collapsed ? 'Expand menu' : 'Collapse menu'}>

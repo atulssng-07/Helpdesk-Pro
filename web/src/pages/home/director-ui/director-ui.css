@@ -562,12 +562,50 @@
   border-color: #101a33;
 }
 
-/* Sidebar Director Suite submenu tweaks */
-.sidebar-subnav-group-label {
-  font-size: 10px;
+/* Dedicated Director sidebar collapsible business-function group headers */
+.dir-nav-group-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: #8ea0c6;
+  font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: #7c8db5;
-  padding: 8px 10px 2px;
+  letter-spacing: 0.06em;
+  padding: 7px 12px 5px;
+  cursor: pointer;
+  text-align: left;
+}
+.dir-nav-group-btn:hover {
+  color: #e2e8f0;
+}
+.dir-nav-group-btn.active {
+  color: #93c5fd;
+}
+.dir-nav-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--sidebar-text);
+  text-decoration: none;
+  margin: 1px 6px;
+}
+.dir-nav-link:hover {
+  background: var(--sidebar-hover);
+  color: #ffffff;
+}
+.dir-nav-link.active {
+  background: #1d5fbf;
+  color: #ffffff;
+  font-weight: 600;
+}
+.dir-ops-divider {
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  margin: 10px 10px 4px;
 }
