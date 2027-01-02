@@ -11,6 +11,7 @@ import { BarList, Card } from '../Home';
 import { RunoIntelligencePanel } from './RunoIntelligencePanel';
 import { FinancialIntelligencePanel } from './FinancialIntelligencePanel';
 import { EngineerIntelligencePanel } from './EngineerIntelligencePanel';
+import { EmployeePerformancePanel } from './EmployeePerformancePanel';
 
 type Preset = 'today' | 'yesterday' | 'this_week' | 'last_week' | 'this_month' | 'last_month' | 'custom';
 
@@ -612,6 +613,14 @@ export function DirectorCommandCentre({ picker }: { picker?: ReactNode }) {
             department={department}
             branch={branch}
             engineerId={engineerId}
+          />
+
+          {/* Phase 5 — Employee Performance Framework & Role-Based Scorecards */}
+          <EmployeePerformancePanel
+            preset={preset}
+            from={from}
+            to={to}
+            department={department}
           />
         </>
       )}

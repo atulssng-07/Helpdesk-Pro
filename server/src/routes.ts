@@ -11,6 +11,7 @@ import { getDirectorFilters, getDirectorOverview } from './dashboard/director.se
 import { getCallAttributionAudit, getRunoBusinessIntelligence, upsertCallAttribution } from './dashboard/runo-bi.service.js';
 import { getFinancialIntelligence } from './dashboard/financial-bi.service.js';
 import { getEngineerIntelligence } from './dashboard/engineer-bi.service.js';
+import { appealScorecardReview, approveKpiTemplate, createKpiTemplate, getEmployeePerformanceOverview } from './dashboard/employee-perf.service.js';
 import { getBranding, getCompany, logoImage, saveCompany, saveLogo } from './settings/company.service.js';
 import { globalSearch } from './search/search.service.js';
 import { attendanceBoard, linkLystlocCustomerSite, linkStaff, listLystlocCustomers, lystlocCustomerContactList, lystlocStaff, refreshAttendance, saveAttendance, syncLiveTracking, syncLystlocCustomers } from './lystloc/lystloc.service.js';
@@ -1164,6 +1165,24 @@ export function apiRoutes(
   api.get('/director/engineer-intelligence', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(await getEngineerIntelligence(db, dashCtx(req), req.query as Record<string, unknown>));
+  });
+  // Phase 5 — Company-wide Employee Performance Framework & Role-Based Scorecards
+  api.get('/director/employee-performance', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await getEmployeePerformanceOverview(db, dashCtx(req), req.query as Record<string, unknown>));
+  });
+  api.post('/director/employee-performance/templates', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json(await createKpiTemplate(db, dashCtx(req), req.body));
+  });
+  api.post('/director/employee-performance/templates/:templateId/approve', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const reason = typeof (req.body as { reason?: unknown })?.reason === 'string' ? (req.body as { reason: string }).reason : undefined;
+    res.json(await approveKpiTemplate(db, dashCtx(req), id(req, 'templateId', 'KPI template'), reason));
+  });
+  api.post('/director/employee-performance/reviews/:reviewId/appeal', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(await appealScorecardReview(db, dashCtx(req), id(req, 'reviewId', 'Scorecard review'), req.body));
   });
   api.get('/dashboard/:key', async (req, res) => {
     const key = String(req.params.key);

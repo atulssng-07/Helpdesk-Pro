@@ -1566,6 +1566,66 @@ export const directorFinancialAudit = pgTable('director_financial_audit', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
 
+// ---- Director Phase 5: Employee Performance Framework & Role-Based Scorecards -------------
+
+export const employeeKpiTemplates = pgTable('employee_kpi_templates', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  templateKey: varchar('template_key', { length: 60 }).notNull(),
+  roleLabel: varchar('role_label', { length: 100 }).notNull(),
+  version: integer('version').notNull().default(1),
+  status: varchar('status', { length: 20 }).notNull().default('draft'),
+  weightsJson: jsonb('weights_json').notNull(),
+  minSampleSize: integer('min_sample_size').notNull().default(5),
+  approvedBy: integer('approved_by').references(() => users.id, { onDelete: 'set null' }),
+  approvedAt: timestamp('approved_at', { withTimezone: true }),
+  createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+  ...timestamps,
+});
+
+export const employeeScorecardReviews = pgTable('employee_scorecard_reviews', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  templateId: bigint('template_id', { mode: 'number' }).notNull().references(() => employeeKpiTemplates.id, { onDelete: 'restrict' }),
+  periodFrom: date('period_from', { mode: 'string' }).notNull(),
+  periodTo: date('period_to', { mode: 'string' }).notNull(),
+  scoreStatus: varchar('score_status', { length: 20 }).notNull().default('provisional'),
+  normalizedScore: numeric('normalized_score', { precision: 6, scale: 2, mode: 'number' }),
+  rawMetricsJson: jsonb('raw_metrics_json').notNull().default({}),
+  explanationJson: jsonb('explanation_json').notNull().default({}),
+  dataCoveragePct: numeric('data_coverage_pct', { precision: 5, scale: 2, mode: 'number' }).notNull().default(0),
+  confidence: varchar('confidence', { length: 12 }).notNull().default('low'),
+  eligibilityNote: text('eligibility_note').notNull().default(''),
+  reviewStatus: varchar('review_status', { length: 24 }).notNull().default('draft'),
+  isPrivateCoaching: boolean('is_private_coaching').notNull().default(true),
+  reviewerId: integer('reviewer_id').references(() => users.id, { onDelete: 'set null' }),
+  reviewNotes: text('review_notes').notNull().default(''),
+  ...timestamps,
+});
+
+export const employeeRecognitions = pgTable('employee_recognitions', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  awardType: varchar('award_type', { length: 60 }).notNull(),
+  periodLabel: varchar('period_label', { length: 40 }).notNull(),
+  reason: text('reason').notNull().default(''),
+  consentVerified: boolean('consent_verified').notNull().default(false),
+  approvedBy: integer('approved_by').references(() => users.id, { onDelete: 'set null' }),
+  publishedAt: timestamp('published_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const employeeScoreAudit = pgTable('employee_score_audit', {
+  id: bigserial('id', { mode: 'number' }).primaryKey(),
+  entityType: varchar('entity_type', { length: 30 }).notNull(),
+  entityId: bigint('entity_id', { mode: 'number' }).notNull(),
+  actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+  action: varchar('action', { length: 40 }).notNull(),
+  reason: text('reason').notNull().default(''),
+  beforeJson: jsonb('before_json'),
+  afterJson: jsonb('after_json').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
 /** Manual, reviewed cross-reference; never a second employee master. */
 export const runoUserMappings = pgTable('runo_user_mappings', {
   runoUserId: varchar('runo_user_id', { length: 140 }).primaryKey(),
